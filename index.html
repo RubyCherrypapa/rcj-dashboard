@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>RCJ 루체파파 주문현황판</title>
+<meta name="description" content="RCJ 루체파파 스마트스토어·쿠팡 주문현황판">
+<meta name="theme-color" content="#ffffff">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="RCJ 현황판">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" href="icons/icon-192.png" sizes="192x192">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+
+<!-- ───────────── 잠금 화면 ───────────── -->
+<section id="lock" class="lock" aria-label="잠금 화면">
+  <div class="lock__inner">
+    <div class="lock__brand">
+      <div class="lock__logoRing">
+        <img class="lock__logo" src="assets/logo.jpg" alt="RCJ 루체파파 스토어 로고" width="104" height="104">
+      </div>
+      <p class="lock__eyebrow">RCJ 루체파파</p>
+      <h1 class="lock__title">주문현황판</h1>
+      <p class="lock__sub" id="lockSub">PIN 4자리를 입력해 주세요</p>
+    </div>
+
+    <div class="pindots" id="pinDots" aria-live="polite" aria-label="입력된 PIN 자릿수">
+      <span class="pindot"></span><span class="pindot"></span><span class="pindot"></span><span class="pindot"></span>
+    </div>
+    <p class="pinerr" id="pinError" role="alert"></p>
+
+    <div class="keypad" id="keypad">
+      <button class="key" type="button" data-key="1">1</button>
+      <button class="key" type="button" data-key="2">2<span class="key__sub">ABC</span></button>
+      <button class="key" type="button" data-key="3">3<span class="key__sub">DEF</span></button>
+      <button class="key" type="button" data-key="4">4<span class="key__sub">GHI</span></button>
+      <button class="key" type="button" data-key="5">5<span class="key__sub">JKL</span></button>
+      <button class="key" type="button" data-key="6">6<span class="key__sub">MNO</span></button>
+      <button class="key" type="button" data-key="7">7<span class="key__sub">PQRS</span></button>
+      <button class="key" type="button" data-key="8">8<span class="key__sub">TUV</span></button>
+      <button class="key" type="button" data-key="9">9<span class="key__sub">WXYZ</span></button>
+      <button class="key key--ghost" type="button" data-key="hint" aria-label="PIN 힌트">힌트</button>
+      <button class="key" type="button" data-key="0">0</button>
+      <button class="key key--ghost" type="button" data-key="del" aria-label="한 자리 지우기">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M9 5h11a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H9L2.6 12.6a1 1 0 0 1 0-1.2L9 5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m12 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <p class="lock__foot">데이터는 암호화되어 있어 PIN 없이는 열리지 않습니다</p>
+  </div>
+</section>
+
+<!-- ───────────── 현황판 ───────────── -->
+<main id="app" class="app" hidden>
+  <header class="topbar">
+    <div class="topbar__brand">
+      <img class="topbar__logo" src="assets/logo.jpg" alt="" width="40" height="40">
+      <div class="topbar__text">
+        <p class="topbar__name" id="brandName">RCJ 루체파파</p>
+        <p class="topbar__sub" id="brandSub">주문현황판</p>
+      </div>
+    </div>
+    <button class="iconbtn" type="button" id="lockBtn" aria-label="잠그기">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="4.5" y="10.5" width="15" height="9.5" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+    </button>
+  </header>
+
+  <div class="metaBar">
+    <p class="metaBar__asof">기준 <b id="asOf">—</b> · <span id="dataBasis">—</span></p>
+    <p class="syncBadge" id="syncBadge">—</p>
+  </div>
+
+  <!-- 오늘 -->
+  <section class="tabpanel" id="tab-today">
+    <article class="hero">
+      <div class="hero__top">
+        <p class="hero__label">미출고 · 확인 필요</p>
+        <span class="pill pill--red" id="heroCount">—</span>
+      </div>
+      <p class="hero__amount" id="heroAmount">—</p>
+      <p class="hero__sub" id="heroSub">—</p>
+    </article>
+
+    <article class="card promo" id="promoCard" hidden>
+      <div class="promo__head">
+        <div>
+          <p class="promo__kicker" id="promoKicker">쿠팡 · 진행 중</p>
+          <h2 class="promo__title" id="promoTitle">—</h2>
+        </div>
+        <div class="promo__timer">
+          <span class="promo__timerLabel">종료까지</span>
+          <span class="promo__timerValue" id="promoTimer">—</span>
+        </div>
+      </div>
+      <div class="promo__prices">
+        <div class="promo__price promo__price--hot">
+          <span class="promo__priceTag" id="promoWowTag">와우</span>
+          <strong id="promoWowPrice">—</strong>
+          <span class="promo__priceNote" id="promoWowNote">—</span>
+        </div>
+        <div class="promo__price">
+          <span class="promo__priceTag" id="promoNormalTag">일반</span>
+          <strong id="promoNormalPrice">—</strong>
+          <span class="promo__priceNote" id="promoNormalNote">—</span>
+        </div>
+      </div>
+      <div class="promo__options" id="promoOptions"></div>
+      <p class="promo__note" id="promoNote"></p>
+    </article>
+
+    <section class="block">
+      <div class="block__head">
+        <h2 class="block__title">오늘의 할 일</h2>
+        <span class="block__hint" id="taskProgress">—</span>
+      </div>
+      <ul class="tasks" id="taskList"></ul>
+    </section>
+
+    <section class="block">
+      <div class="block__head">
+        <h2 class="block__title">다가오는 기한</h2>
+      </div>
+      <div class="deadlines" id="deadlineList"></div>
+    </section>
+
+    <section class="block">
+      <div class="block__head">
+        <h2 class="block__title">실적 스냅샷</h2>
+        <span class="block__hint" id="perfNote">—</span>
+      </div>
+      <div class="perf" id="perfList"></div>
+    </section>
+
+    <p class="footnote" id="appFoot">매출 · 재고는 마지막 실측값이에요. 갱신은 루체파파에게 “현황판 업데이트해줘”라고 말하면 돼요.</p>
+  </section>
+
+  <!-- 정산 -->
+  <section class="tabpanel" id="tab-calc" hidden>
+    <article class="card calc">
+      <div class="calc__head">
+        <h2 class="calc__title">오늘 정산 · 택배비</h2>
+        <p class="calc__date" id="calcDate">—</p>
+      </div>
+
+      <div class="calc__group">
+        <div class="calc__groupHead">
+          <span class="dot dot--naver"></span><span id="calcNaverName">네이버</span>
+          <span class="calc__fee" id="calcNaverFee">수수료 —</span>
+        </div>
+        <div class="calc__fields">
+          <label class="field">
+            <span class="field__label">주문 건수</span>
+            <input class="field__input" id="naverCount" inputmode="numeric" type="number" min="0" step="1" placeholder="0" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="field__label">매출 금액</span>
+            <span class="field__won"><input class="field__input" id="naverAmount" inputmode="numeric" type="text" placeholder="0" autocomplete="off"><span>원</span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="calc__group">
+        <div class="calc__groupHead">
+          <span class="dot dot--coupang"></span><span id="calcCoupangName">쿠팡</span>
+          <span class="calc__fee" id="calcCoupangFee">수수료 —</span>
+        </div>
+        <div class="calc__fields">
+          <label class="field">
+            <span class="field__label">주문 건수</span>
+            <input class="field__input" id="coupangCount" inputmode="numeric" type="number" min="0" step="1" placeholder="0" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="field__label">매출 금액</span>
+            <span class="field__won"><input class="field__input" id="coupangAmount" inputmode="numeric" type="text" placeholder="0" autocomplete="off"><span>원</span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="calc__group">
+        <div class="calc__groupHead">
+          <span class="dot dot--box"></span><span>출고 박스</span>
+          <span class="calc__fee" id="calcBoxFee">박스당 —</span>
+        </div>
+        <div class="calc__fields calc__fields--single">
+          <label class="field">
+            <span class="field__label">오늘 나간 박스 수</span>
+            <input class="field__input" id="boxCount" inputmode="numeric" type="number" min="0" step="1" placeholder="0" autocomplete="off">
+          </label>
+        </div>
+        <p class="calc__inlineNote" id="boxFeeNote">—</p>
+      </div>
+
+      <div class="calc__result">
+        <div class="calc__row"><span>총 매출</span><b id="sumRevenue">0원</b></div>
+        <div class="calc__row calc__row--muted"><span>판매 수수료</span><b id="sumFee">-0원</b></div>
+        <div class="calc__row calc__row--muted"><span>나갈 택배비</span><b id="sumBox">-0원</b></div>
+        <p class="calc__costNote" id="costNote">—</p>
+      </div>
+
+      <div class="calc__actions">
+        <button class="btn btn--ghost" type="button" id="calcReset">오늘 기록 지우기</button>
+        <span class="calc__saved" id="calcSaved">자동 저장됨</span>
+      </div>
+    </article>
+
+    <div class="calcMini" id="calcMini" hidden>
+      <span>예상 순매출</span>
+      <b id="calcMiniNet">0원</b>
+    </div>
+  </section>
+
+  <!-- 재고 -->
+  <section class="tabpanel" id="tab-stock" hidden>
+    <div class="stock" id="stockList"></div>
+  </section>
+
+  <!-- 마진 -->
+  <section class="tabpanel" id="tab-margin" hidden>
+    <div class="chips" id="marginChips"></div>
+    <div class="products" id="productList"></div>
+    <p class="footnote">표시된 순마진은 확인된 실측 계산값입니다. 원가가 <b>미확인</b>인 품목은 실제 정산과 다를 수 있어요.</p>
+  </section>
+
+  <nav class="tabbar" aria-label="현황판 탭">
+    <button class="tabbar__btn is-active" type="button" data-tab="today">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 10.6 12 4l8 6.6V20a1 1 0 0 1-1 1h-4.6v-6H9.6v6H5a1 1 0 0 1-1-1v-9.4Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+      <span>오늘</span>
+    </button>
+    <button class="tabbar__btn" type="button" data-tab="calc">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><rect x="5" y="3.5" width="14" height="17" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8.5 7.5h7M8.5 12h.01M12 12h.01M15.5 12h.01M8.5 16h.01M12 16h.01M15.5 16h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <span>정산</span>
+    </button>
+    <button class="tabbar__btn" type="button" data-tab="stock">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M3.5 7.6 12 3.5l8.5 4.1v8.8L12 20.5l-8.5-4.1V7.6Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M3.6 7.6 12 11.8l8.4-4.2M12 11.8v8.6" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
+      <span>재고</span>
+    </button>
+    <button class="tabbar__btn" type="button" data-tab="margin">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12.5 3.5h4.8a1.2 1.2 0 0 1 1.2 1.2v4.8L9.8 18.2a1.2 1.2 0 0 1-1.7 0l-4.3-4.3a1.2 1.2 0 0 1 0-1.7l8.7-8.7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="15.8" cy="7.6" r="1.4" fill="currentColor"/></svg>
+      <span>마진</span>
+    </button>
+  </nav>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="assets/app.js" defer></script>
+</body>
+</html>
