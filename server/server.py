@@ -1,0 +1,982 @@
+#!/usr/bin/env python3
+"""
+RCJ 루체파파 — 네이버 스마트스토어 API 중계 서버 (v2)
+
+이 파일에는 어떤 시크릿도 들어 있지 않습니다.
+자격 증명은 같은 폴더의 `.env` 파일에서만 읽습니다.
+
+    NAVER_CLIENT_ID=...
+    NAVER_CLIENT_SECRET=...
+    DASHBOARD_PIN=0514
+
+프론트엔드(https://rubycherrypapa.github.io/rcj-dashboard/)가 이 서버에
+HTTPS 로 접속해 PIN 을 보내면, 서버가 네이버 커머스 API 를 대신 호출해
+주문·매출·재고를 돌려줍니다. PIN 이 없으면 아무 데이터도 나가지 않습니다.
+
+실행:  uvicorn server:app --host 127.0.0.1 --port 8000
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hmac
+import json
+import logging
+import os
+import re
+import time
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+import bcrypt
+import httpx
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+# ─────────────────────────── 설정 ───────────────────────────
+VERSION = "2.0.0"
+SERVICE = "RCJ 루체파파 네이버 API 중계"
+KST = timezone(timedelta(hours=9))
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def load_env(path: Path) -> None:
+    """아주 작은 .env 파서. 이미 있는 환경변수는 건드리지 않습니다."""
+    if not path.exists():
+        return
+    try:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except Exception:  # pragma: no cover - .env 손상은 치명적이지 않게
+        logging.getLogger("rcj").warning(".env 파일을 읽지 못했습니다: %s", path)
+
+
+load_env(Path(os.environ.get("RCJ_ENV_FILE", str(BASE_DIR / ".env"))))
+
+DATA_DIR = Path(os.environ.get("RCJ_DATA_DIR", str(BASE_DIR / "data")))
+MANUAL_FILE = DATA_DIR / "manual_data.json"
+COSTS_FILE = DATA_DIR / "costs.json"
+CACHE_DIR = DATA_DIR / "cache"
+
+NAVER_API_BASE = os.environ.get("NAVER_API_BASE", "https://api.commerce.naver.com/external").rstrip("/")
+NAVER_CLIENT_ID = os.environ.get("NAVER_CLIENT_ID", "").strip()
+NAVER_CLIENT_SECRET = os.environ.get("NAVER_CLIENT_SECRET", "").strip()
+DASHBOARD_PIN = os.environ.get("DASHBOARD_PIN", "0514").strip() or "0514"
+
+FEE_RATE = float(os.environ.get("NAVER_FEE_RATE", "0.056"))       # 네이버 판매 수수료 5.6%
+BOX_FEE = int(float(os.environ.get("BOX_FEE", "3000")))            # 주문 1건당 출고 택배비 3,000원
+ALLOWED_ORIGINS = os.environ.get("ALLOWED_ORIGINS", "*").strip()
+
+CACHE_TTL_CURRENT = int(os.environ.get("CACHE_TTL_CURRENT", "180"))       # 초 (이번 달)
+CACHE_TTL_PAST = int(os.environ.get("CACHE_TTL_PAST", "21600"))            # 초 (지난 달)
+REFRESH_DAYS = int(os.environ.get("REFRESH_DAYS", "2"))                    # 새로고침 시 다시 받는 최근 일수
+REQUEST_SPACING = float(os.environ.get("REQUEST_SPACING", "0.55"))         # 초 (초당 2회 제한 대응)
+HTTP_TIMEOUT = float(os.environ.get("HTTP_TIMEOUT", "25"))
+
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
+                    format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("rcj")
+
+# 네이버 상품주문상태 코드
+ST_PAYMENT_WAIT = "PAYMENT_WAIT"
+ST_UNSHIPPED = {"PAYED", "PREPARING", "ACCEPT", "PAYMENT_WAIT"}
+ST_SHIPPING = {"DISPATCHED", "DELIVERING"}
+ST_DELIVERED = {"DELIVERED", "PURCHASE_DECIDED"}
+ST_CANCELED = {"CANCELED", "CANCEL_DONE", "CANCEL_REQUESTED", "RETURNED", "RETURN_DONE",
+               "RETURN_REQUESTED", "EXCHANGED", "EXCHANGE_DONE", "EXCHANGE_REQUESTED"}
+
+STATUS_LABEL = {
+    "PAYMENT_WAIT": "결제대기",
+    "PAYED": "결제완료",
+    "PREPARING": "상품준비",
+    "ACCEPT": "발주확인",
+    "DISPATCHED": "배송지시",
+    "DELIVERING": "배송중",
+    "DELIVERED": "배송완료",
+    "PURCHASE_DECIDED": "구매확정",
+    "CANCELED": "취소완료",
+    "RETURNED": "반품완료",
+    "EXCHANGED": "교환완료",
+}
+
+
+# ─────────────────────────── 공용 유틸 ───────────────────────────
+def _now() -> datetime:
+    return datetime.now(KST)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(KST).strftime("%Y-%m-%dT%H:%M:%S.000+09:00")
+
+
+def _pick(d: Dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for k in keys:
+        if isinstance(d, dict) and d.get(k) not in (None, ""):
+            return d[k]
+    return default
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(str(value).replace(",", "").strip()))
+    except Exception:
+        return default
+
+
+def _parse_dt(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    return dt.astimezone(KST)
+
+
+def month_bounds(month: str) -> Tuple[date, date]:
+    """'2026-12' → (2026-12-01, 2027-01-01)"""
+    if not re.fullmatch(r"\d{4}-\d{2}", month or ""):
+        raise HTTPException(status_code=400, detail="month 형식은 YYYY-MM 입니다")
+    y, m = int(month[:4]), int(month[5:7])
+    if not 1 <= m <= 12:
+        raise HTTPException(status_code=400, detail="month 값이 올바르지 않습니다")
+    start = date(y, m, 1)
+    end = date(y + (1 if m == 12 else 0), 1 if m == 12 else m + 1, 1)
+    return start, end
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    tmp.replace(path)
+
+
+_PIN_FAILS: Dict[str, List[float]] = {}
+PIN_FAIL_LIMIT = 15          # 10분에 15회까지
+PIN_FAIL_WINDOW = 600
+
+
+def require_pin(x_dashboard_pin: Optional[str], request: Optional[Request] = None) -> None:
+    """PIN 검증 + 무차별 대입 방지(같은 IP 가 10분에 15회 넘게 틀리면 잠시 차단)."""
+    ip = "-"
+    try:
+        if request is not None and request.client is not None:
+            ip = request.client.host or "-"
+    except Exception:
+        pass
+    now = time.time()
+    recent = [t for t in _PIN_FAILS.get(ip, []) if now - t < PIN_FAIL_WINDOW]
+    _PIN_FAILS[ip] = recent
+    if len(recent) >= PIN_FAIL_LIMIT:
+        raise HTTPException(status_code=429, detail="PIN 을 너무 많이 틀렸습니다. 10분 뒤 다시 시도해 주세요")
+
+    if not x_dashboard_pin:
+        recent.append(now)
+        raise HTTPException(status_code=401, detail="PIN 이 필요합니다 (X-Dashboard-Pin)")
+    if not hmac.compare_digest(str(x_dashboard_pin), DASHBOARD_PIN):
+        recent.append(now)
+        raise HTTPException(status_code=401, detail="PIN 이 맞지 않습니다")
+    _PIN_FAILS.pop(ip, None)
+
+
+# ─────────────────────────── 네이버 커머스 API ───────────────────────────
+class NaverError(Exception):
+    def __init__(self, message: str, code: str = "NAVER_ERROR", status: int = 502):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status = status
+
+
+class _RateLimiter:
+    """'API 별 초당 2회' 제한에 맞춰 호출 간격을 벌립니다."""
+
+    def __init__(self, spacing: float) -> None:
+        self._spacing = max(0.0, spacing)
+        self._last = 0.0
+        self._lock = asyncio.Lock()
+
+    async def wait(self) -> None:
+        async with self._lock:
+            delta = time.monotonic() - self._last
+            if delta < self._spacing:
+                await asyncio.sleep(self._spacing - delta)
+            self._last = time.monotonic()
+
+
+class NaverClient:
+    def __init__(self, client_id: str, client_secret: str, base: str) -> None:
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.base = base
+        self._token: Optional[str] = None
+        self._token_exp = 0.0
+        self._token_lock = asyncio.Lock()
+        self._rl = _RateLimiter(REQUEST_SPACING)
+        self._http: Optional[httpx.AsyncClient] = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.client_id and self.client_secret)
+
+    async def http(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(timeout=HTTP_TIMEOUT, base_url=self.base)
+        return self._http
+
+    async def close(self) -> None:
+        if self._http is not None and not self._http.is_closed:
+            await self._http.aclose()
+
+    # ── 인증 (bcrypt 전자서명 + base64) ──
+    def _sign(self, timestamp: str) -> str:
+        password = "{}_{}".format(self.client_id, timestamp).encode("utf-8")
+        try:
+            hashed = bcrypt.hashpw(password, self.client_secret.encode("utf-8"))
+        except ValueError as exc:
+            raise NaverError(
+                "Client Secret 형식이 올바르지 않습니다. 커머스API센터의 '애플리케이션 시크릿'을 "
+                "그대로 복사했는지 확인해 주세요. ({})".format(exc),
+                code="BAD_SECRET", status=500)
+        return base64.b64encode(hashed).decode("ascii")
+
+    async def token(self, force: bool = False) -> str:
+        if not self.configured:
+            raise NaverError("네이버 API 키가 설정되지 않았습니다 (.env 확인)", code="NO_CREDENTIALS", status=503)
+        if not force and self._token and time.time() < self._token_exp - 300:
+            return self._token
+        async with self._token_lock:
+            if not force and self._token and time.time() < self._token_exp - 300:
+                return self._token
+            timestamp = str(int(time.time() * 1000))
+            form = {
+                "client_id": self.client_id,
+                "timestamp": timestamp,
+                "grant_type": "client_credentials",
+                "client_secret_sign": self._sign(timestamp),
+                "type": "SELF",
+            }
+            http = await self.http()
+            try:
+                res = await http.post("/v1/oauth2/token", data=form,
+                                      headers={"Content-Type": "application/x-www-form-urlencoded"})
+            except httpx.HTTPError as exc:
+                raise NaverError("네이버 인증 서버에 연결하지 못했습니다: {}".format(exc.__class__.__name__),
+                                 code="NETWORK")
+            if res.status_code != 200:
+                raise NaverError(
+                    "네이버 인증 실패 (HTTP {}): {}".format(res.status_code, _short_body(res)),
+                    code="AUTH_FAILED", status=502)
+            try:
+                payload = res.json()
+            except Exception:
+                raise NaverError("네이버 인증 응답을 해석하지 못했습니다", code="BAD_RESPONSE")
+            token = payload.get("access_token")
+            if not token:
+                raise NaverError("네이버 인증 응답에 토큰이 없습니다: {}".format(_short_body(res)),
+                                 code="AUTH_FAILED")
+            self._token = token
+            self._token_exp = time.time() + _to_int(payload.get("expires_in"), 10800)
+            return token
+
+    async def request(self, method: str, path: str, *, params: Optional[dict] = None,
+                      json_body: Optional[dict] = None, retry_auth: bool = True) -> dict:
+        token = await self.token()
+        await self._rl.wait()
+        http = await self.http()
+        headers = {"Authorization": "Bearer " + token}
+        try:
+            res = await http.request(method, path, params=params, json=json_body, headers=headers)
+        except httpx.HTTPError as exc:
+            raise NaverError("네이버 API 호출 실패: {}".format(exc.__class__.__name__), code="NETWORK")
+
+        if res.status_code == 401 and retry_auth:
+            await self.token(force=True)
+            return await self.request(method, path, params=params, json_body=json_body, retry_auth=False)
+        if res.status_code >= 400:
+            code = "HTTP_{}".format(res.status_code)
+            message = _short_body(res)
+            try:
+                body = res.json()
+                code = str(body.get("code") or code)
+                message = str(body.get("message") or message)
+            except Exception:
+                pass
+            raise NaverError("네이버 API 오류 ({}): {}".format(code, message), code=code, status=502)
+        try:
+            return res.json()
+        except Exception:
+            raise NaverError("네이버 API 응답을 해석하지 못했습니다", code="BAD_RESPONSE")
+
+    # ── 주문 ──
+    async def orders_between(self, start: datetime, end: datetime) -> List[dict]:
+        """24시간 이내 구간의 '조건형 상품 주문 상세 내역 조회' (페이지 전체)."""
+        out: List[dict] = []
+        page = 1
+        while page <= 40:
+            params = {
+                "from": _iso(start),
+                "to": _iso(end),
+                "rangeType": "PAYED_DATETIME",
+                "pageSize": 300,
+                "page": page,
+                "quantityClaimCompatibility": "true",
+            }
+            payload = await self.request("GET", "/v1/pay-order/seller/product-orders", params=params)
+            data = payload.get("data") or {}
+            contents = data.get("contents") or []
+            for item in contents:
+                po = item.get("content") if isinstance(item, dict) else None
+                if not isinstance(po, dict):
+                    po = item
+                po = po.get("productOrder") or po
+                if isinstance(po, dict) and po:
+                    out.append(normalize_order(po, item))
+            pagination = data.get("pagination") or {}
+            if not pagination.get("hasNext") or not contents:
+                break
+            page += 1
+        return out
+
+    async def products(self) -> List[dict]:
+        body = {
+            "productStatusTypes": ["SALE", "OUTOFSTOCK", "SUSPENSION"],
+            "page": 1,
+            "size": 100,
+            "orderType": "NO",
+        }
+        payload = await self.request("POST", "/v1/products/search", json_body=body)
+        data = payload.get("data") or {}
+        contents = data.get("contents") or data.get("content") or []
+        if isinstance(contents, dict):
+            contents = contents.get("contents") or []
+        items: List[dict] = []
+        for entry in contents:
+            if not isinstance(entry, dict):
+                continue
+            items.extend(normalize_products(entry))
+        # 같은 상품이 여러 채널로 중복되면 스마트스토어 기준으로 하나만 남깁니다.
+        seen = set()
+        unique = []
+        for item in items:
+            key = (item.get("channelProductNo") or item.get("productName"), item.get("status"))
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(item)
+        return unique
+
+
+def _short_body(res: httpx.Response, limit: int = 300) -> str:
+    try:
+        return res.text[:limit].replace("\n", " ")
+    except Exception:
+        return "(응답 본문 없음)"
+
+
+def normalize_order(po: Dict[str, Any], wrapper: Optional[Dict[str, Any]] = None) -> dict:
+    """상품주문(productOrder) 응답을 대시보드가 쓰는 얇은 형태로 바꿉니다."""
+    wrapper = wrapper if isinstance(wrapper, dict) else {}
+    claim_status = _pick(po, "claimStatus") or _pick(wrapper, "claimStatus") or ""
+    claim_type = _pick(po, "claimType") or _pick(wrapper, "claimType") or ""
+    status = str(_pick(po, "productOrderStatus", "productOrderStatusType", default="") or "")
+    amount = _to_int(_pick(po, "initialPaymentAmount", "totalPaymentAmount",
+                           "remainPaymentAmount", default=0))
+    product_amount = _to_int(_pick(po, "initialProductAmount", "totalProductAmount", default=0))
+    quantity = _to_int(_pick(po, "initialQuantity", "quantity", default=1), 1)
+    payment_raw = _pick(po, "paymentDate", "initialPaymentDate", "orderDate")
+    payment_dt = _parse_dt(payment_raw)
+    name = _pick(po, "productName", "sellerProductName", "productNameText", default="(상품명 없음)")
+    option = _pick(po, "productOption", "optionName", default="")
+    if isinstance(option, str) and option and not str(name).endswith(str(option)):
+        display_name = "{} ({})".format(name, option)
+    else:
+        display_name = str(name)
+    product_order_id = str(_pick(po, "productOrderId", default=""))
+    return {
+        "productOrderId": product_order_id,
+        "orderId": str(_pick(po, "orderId", default="")),
+        "productId": str(_pick(po, "productId", default="")),
+        "sellerProductId": str(_pick(po, "sellerProductId", "sellerProductCode", default="")),
+        "productName": display_name,
+        "quantity": quantity,
+        "amount": amount,
+        "productAmount": product_amount or amount,
+        "status": status,
+        "statusLabel": STATUS_LABEL.get(status, status or "상태미확인"),
+        "claimStatus": str(claim_status),
+        "claimType": str(claim_type),
+        "paymentDate": payment_dt.isoformat() if payment_dt else None,
+        "paymentDateRaw": str(payment_raw or ""),
+    }
+
+
+def normalize_products(entry: Dict[str, Any]) -> List[dict]:
+    """상품 검색 결과 1건 → 판매상태·재고가 담긴 상품 목록."""
+    origin = entry.get("originProduct") or {}
+    channel = entry.get("channelProduct") or {}
+    channels = entry.get("channelProducts") or []
+    if not channel and isinstance(channels, list) and channels:
+        channel = channels[0] if isinstance(channels[0], dict) else {}
+
+    def build(ch: Dict[str, Any]) -> dict:
+        name = _pick(ch, "name", "channelProductName") or _pick(origin, "name", default="(상품명 없음)")
+        status = str(_pick(ch, "statusType") or _pick(origin, "statusType", default="") or "")
+        stock = _pick(ch, "stockQuantity")
+        if stock is None:
+            stock = _pick(origin, "stockQuantity")
+        sale_price = _pick(ch, "salePrice") or _pick(origin, "salePrice")
+        return {
+            "productName": str(name),
+            "channelProductNo": str(_pick(ch, "channelProductNo", default="") or _pick(origin, "channelProductNo", default="")),
+            "originProductNo": str(_pick(entry, "originProductNo", default="") or _pick(origin, "id", default="")),
+            "status": status,
+            "statusLabel": product_status_label(status),
+            "stock": None if stock is None else _to_int(stock, 0),
+            "salePrice": None if sale_price is None else _to_int(sale_price, 0),
+        }
+
+    base = build(channel)
+    result = [base]
+    for ch in channels[1:]:
+        if isinstance(ch, dict):
+            extra = build(ch)
+            if extra.get("channelProductNo") and extra["channelProductNo"] != base.get("channelProductNo"):
+                result.append(extra)
+    return result
+
+
+def product_status_label(status: str) -> str:
+    return {
+        "SALE": "판매중",
+        "OUTOFSTOCK": "품절",
+        "SUSPENSION": "판매중지",
+        "WAIT": "판매대기",
+        "CLOSE": "판매종료",
+        "PROHIBITION": "판매금지",
+        "UNADMISSION": "승인대기",
+        "REJECTION": "승인거절",
+        "DELETE": "삭제",
+    }.get(status, status or "상태미확인")
+
+
+# ─────────────────────────── 집계 ───────────────────────────
+def _is_canceled(order: dict) -> bool:
+    return order.get("status") in ST_CANCELED or order.get("claimStatus") in ST_CANCELED
+
+
+def _is_unshipped(order: dict) -> bool:
+    return (not _is_canceled(order)) and (order.get("status") in ST_UNSHIPPED)
+
+
+def _is_shipping(order: dict) -> bool:
+    return (not _is_canceled(order)) and (order.get("status") in ST_SHIPPING)
+
+
+def load_costs() -> Dict[str, int]:
+    raw = _read_json(COSTS_FILE, {})
+    costs: Dict[str, int] = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if isinstance(value, (int, float)):
+                costs[str(key)] = int(value)
+            elif isinstance(value, str) and value.strip().isdigit():
+                costs[str(key)] = int(value.strip())
+    return costs
+
+
+def match_cost(name: str, costs: Dict[str, int]) -> Optional[int]:
+    if not costs:
+        return None
+    lowered = name.replace(" ", "").lower()
+    best: Optional[Tuple[int, int]] = None
+    for key, value in costs.items():
+        token = key.replace(" ", "").lower()
+        if token and token in lowered:
+            score = len(token)
+            if best is None or score > best[0]:
+                best = (score, value)
+    return best[1] if best else None
+
+
+class MonthCache:
+    """월별 주문 캐시 (메모리 + 디스크). API 호출 제한을 지키기 위한 장치."""
+
+    def __init__(self, directory: Path) -> None:
+        self.dir = directory
+        self.mem: Dict[str, dict] = {}
+
+    def _path(self, month: str) -> Path:
+        return self.dir / "orders-{}.json".format(month)
+
+    def get(self, month: str, ttl: int) -> Optional[dict]:
+        entry = self.mem.get(month)
+        if entry is None:
+            entry = _read_json(self._path(month), None)
+            if entry:
+                self.mem[month] = entry
+        if not entry:
+            return None
+        age = time.time() - float(entry.get("fetchedAtTs") or 0)
+        if age > ttl:
+            return None
+        return entry
+
+    def peek(self, month: str) -> Optional[dict]:
+        entry = self.mem.get(month)
+        if entry is None:
+            entry = _read_json(self._path(month), None)
+            if entry:
+                self.mem[month] = entry
+        return entry
+
+    def put(self, month: str, orders: Dict[str, dict], fetched_at: datetime) -> dict:
+        entry = {
+            "month": month,
+            "fetchedAt": fetched_at.isoformat(timespec="seconds"),
+            "fetchedAtTs": time.time(),
+            "orders": orders,
+        }
+        self.mem[month] = entry
+        try:
+            _write_json(self._path(month), entry)
+        except Exception as exc:  # 디스크 쓰기 실패는 치명적이지 않음
+            log.warning("월 캐시 저장 실패: %s", exc)
+        return entry
+
+
+CACHE = MonthCache(CACHE_DIR)
+
+
+async def fetch_month(client: NaverClient, month: str, force: bool = False, full: bool = False) -> dict:
+    """월 전체 주문을 모읍니다. 캐시가 있으면 최근 며칠만 다시 받아 갱신합니다."""
+    start, end = month_bounds(month)
+    now = _now()
+    today = now.date()
+    ttl = CACHE_TTL_CURRENT if (start <= today < end) else CACHE_TTL_PAST
+
+    cached = None if force else CACHE.get(month, ttl)
+    if cached:
+        return {"orders": cached["orders"], "fetchedAt": cached["fetchedAt"], "cached": True,
+                "fullFetch": False, "apiCalls": 0}
+
+    previous = None if full else CACHE.peek(month)
+    warnings: List[str] = []
+    orders: Dict[str, dict] = {}
+    api_calls = 0
+
+    if previous and isinstance(previous.get("orders"), dict):
+        orders = dict(previous["orders"])
+        # 최근 REFRESH_DAYS 일만 다시 받아 덮어씁니다.
+        # 캐시가 오래돼 비어 있는 구간이 생기면 그 구간부터 다시 받습니다.
+        refresh_from = today - timedelta(days=max(1, REFRESH_DAYS))
+        try:
+            last_day = datetime.fromtimestamp(float(previous.get("fetchedAtTs") or 0), KST).date() - timedelta(days=1)
+            refresh_from = min(refresh_from, last_day)
+        except Exception:
+            pass
+        resume_from = max(start, refresh_from)
+    else:
+        resume_from = start
+
+    cursor = datetime.combine(resume_from, datetime.min.time(), tzinfo=KST)
+    hard_end = datetime.combine(min(end, today + timedelta(days=1)), datetime.min.time(), tzinfo=KST)
+    if hard_end > now:
+        hard_end = now
+    if cursor >= hard_end:
+        cursor = datetime.combine(start, datetime.min.time(), tzinfo=KST)
+        hard_end = min(hard_end, now)
+        if cursor >= hard_end:
+            hard_end = cursor + timedelta(minutes=1)
+
+    while cursor < hard_end:
+        chunk_end = min(cursor + timedelta(hours=24), hard_end)
+        # 이 구간에 해당하는 기존 캐시는 먼저 지워 중복 집계를 막습니다.
+        if previous:
+            for pid, order in list(orders.items()):
+                pay = _parse_dt(order.get("paymentDate"))
+                if pay and cursor <= pay < chunk_end:
+                    orders.pop(pid, None)
+        try:
+            chunk = await client.orders_between(cursor, chunk_end)
+        except NaverError as exc:
+            log.warning("주문 조회 실패 %s ~ %s: %s", cursor, chunk_end, exc.message)
+            warnings.append("{}~{} 구간 조회 실패: {}".format(
+                cursor.strftime("%m-%d %H:%M"), chunk_end.strftime("%m-%d %H:%M"), exc.message))
+            raise
+        api_calls += 1
+        for order in chunk:
+            key = order.get("productOrderId") or "{}-{}".format(
+                order.get("orderId"), order.get("productId"))
+            orders[key] = order
+        cursor = chunk_end
+
+    fetched_at = _now()
+    CACHE.put(month, orders, fetched_at)
+    return {"orders": orders, "fetchedAt": fetched_at.isoformat(timespec="seconds"),
+            "cached": False, "fullFetch": previous is None, "apiCalls": api_calls,
+            "warnings": warnings}
+
+
+def summarize_month(month: str, orders: Iterable[dict], manual: dict) -> dict:
+    start, end = month_bounds(month)
+    count = 0
+    revenue = 0
+    product_amount = 0
+    canceled_count = 0
+    canceled_amount = 0
+    quantities = 0
+    status_counts: Dict[str, int] = {}
+    costs = load_costs()
+    cogs: Optional[int] = 0 if costs else None
+    unmatched: Dict[str, int] = {}
+    by_product: Dict[str, dict] = {}
+
+    for order in orders:
+        status = order.get("status") or ""
+        status_counts[status] = status_counts.get(status, 0) + 1
+        if _is_canceled(order):
+            canceled_count += 1
+            canceled_amount += int(order.get("amount") or 0)
+            continue
+        count += 1
+        amount = int(order.get("amount") or 0)
+        revenue += amount
+        product_amount += int(order.get("productAmount") or amount)
+        qty = int(order.get("quantity") or 1)
+        quantities += qty
+
+        name = str(order.get("productName") or "")
+        bucket = by_product.setdefault(name, {"name": name, "count": 0, "quantity": 0, "revenue": 0})
+        bucket["count"] += 1
+        bucket["quantity"] += qty
+        bucket["revenue"] += amount
+
+        if cogs is not None:
+            unit = match_cost(name, costs)
+            if unit is None:
+                unmatched[name] = unmatched.get(name, 0) + qty
+            else:
+                cogs += unit * qty
+
+    fee = int(round(revenue * FEE_RATE))
+    box_fee = count * BOX_FEE
+    ad_cost = _to_int(manual.get("adCost"))
+    other_cost = _to_int(manual.get("otherCost"))
+    net = revenue - fee - box_fee - ad_cost - other_cost - (cogs or 0)
+
+    return {
+        "month": month,
+        "orderCount": count,
+        "revenue": revenue,
+        "productAmount": product_amount,
+        "quantity": quantities,
+        "canceledCount": canceled_count,
+        "canceledAmount": canceled_amount,
+        "averageOrderValue": int(round(revenue / count)) if count else 0,
+        "feeRate": FEE_RATE,
+        "fee": fee,
+        "boxCount": count,
+        "boxFee": box_fee,
+        "adCost": ad_cost,
+        "otherCost": other_cost,
+        "costOfGoods": cogs,
+        "unmatchedProducts": [{"name": k, "quantity": v} for k, v in
+                              sorted(unmatched.items(), key=lambda kv: -kv[1])][:12],
+        "netProfit": net,
+        "settleEstimate": revenue - fee,
+        "statusCounts": status_counts,
+        "byProduct": sorted(by_product.values(), key=lambda x: -x["revenue"])[:10],
+    }
+
+
+def summarize_today(orders: Iterable[dict], today: date) -> dict:
+    new_orders = 0
+    new_revenue = 0
+    unshipped = 0
+    shipping = 0
+    delivered = 0
+    canceled = 0
+    returned = 0
+    pending_amount = 0
+    for order in orders:
+        pay = _parse_dt(order.get("paymentDate"))
+        if not pay or pay.date() != today:
+            continue
+        if _is_canceled(order):
+            canceled += 1
+            continue
+        new_orders += 1
+        new_revenue += int(order.get("amount") or 0)
+        if _is_unshipped(order):
+            unshipped += 1
+            pending_amount += int(order.get("amount") or 0)
+        elif _is_shipping(order):
+            shipping += 1
+        elif order.get("status") in ST_DELIVERED:
+            delivered += 1
+    return {
+        "newOrders": new_orders,
+        "newRevenue": new_revenue,
+        "unshipped": unshipped,
+        "shipping": shipping,
+        "delivered": delivered,
+        "canceled": canceled,
+        "returned": returned,
+        "pendingAmount": pending_amount,
+    }
+
+
+def recent_orders(orders: Iterable[dict], limit: int = 8) -> List[dict]:
+    def key(order: dict) -> float:
+        dt = _parse_dt(order.get("paymentDate"))
+        return dt.timestamp() if dt else 0.0
+
+    items = sorted(orders, key=key, reverse=True)[:limit]
+    out = []
+    for order in items:
+        out.append({
+            "productOrderId": order.get("productOrderId"),
+            "orderId": order.get("orderId"),
+            "productName": order.get("productName"),
+            "quantity": order.get("quantity"),
+            "amount": order.get("amount"),
+            "status": order.get("status"),
+            "statusLabel": order.get("statusLabel"),
+            "paymentDate": order.get("paymentDate"),
+        })
+    return out
+
+
+# ─────────────────────────── 수기 데이터 ───────────────────────────
+def read_manual() -> dict:
+    raw = _read_json(MANUAL_FILE, {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def manual_for(month: str) -> dict:
+    entry = read_manual().get(month) or {}
+    return {
+        "month": month,
+        "adCost": _to_int(entry.get("adCost")),
+        "otherCost": _to_int(entry.get("otherCost")),
+        "memo": str(entry.get("memo") or ""),
+        "updatedAt": entry.get("updatedAt"),
+    }
+
+
+# ─────────────────────────── 앱 ───────────────────────────
+app = FastAPI(title=SERVICE, version=VERSION, docs_url=None, redoc_url=None)
+
+origins = ["*"] if ALLOWED_ORIGINS in ("*", "") else [o.strip() for o in ALLOWED_ORIGINS.split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["X-Dashboard-Pin", "Content-Type"],
+    max_age=600,
+)
+
+naver = NaverClient(NAVER_CLIENT_ID, NAVER_CLIENT_SECRET, NAVER_API_BASE)
+
+
+@app.on_event("shutdown")
+async def _shutdown() -> None:
+    await naver.close()
+
+
+@app.exception_handler(NaverError)
+async def _naver_error_handler(_: Request, exc: NaverError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status,
+                        content={"ok": False, "error": {"code": exc.code, "message": exc.message}})
+
+
+class PinBody(BaseModel):
+    pin: str = Field(default="", max_length=32)
+
+
+class ManualBody(BaseModel):
+    month: str = Field(max_length=7)
+    adCost: int = Field(default=0, ge=0, le=10 ** 9)
+    otherCost: int = Field(default=0, ge=0, le=10 ** 9)
+    memo: str = Field(default="", max_length=200)
+
+
+@app.get("/")
+async def root() -> dict:
+    return {"ok": True, "service": SERVICE, "version": VERSION,
+            "message": "PIN 이 있어야 데이터가 나갑니다. /api/health 로 상태를 확인하세요."}
+
+
+@app.get("/api/health")
+async def health() -> dict:
+    return {
+        "ok": True,
+        "service": SERVICE,
+        "version": VERSION,
+        "time": _now().isoformat(timespec="seconds"),
+        "naver": {
+            "configured": naver.configured,
+            "apiBase": NAVER_API_BASE,
+            "tokenCached": bool(naver._token and time.time() < naver._token_exp),
+        },
+        "data": {"manualFile": str(MANUAL_FILE), "writable": _writable(DATA_DIR)},
+    }
+
+
+def _writable(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write-test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True
+    except Exception:
+        return False
+
+
+@app.post("/api/verify-pin")
+async def verify_pin(body: PinBody, request: Request,
+                     x_dashboard_pin: Optional[str] = Header(default=None)) -> dict:
+    require_pin(body.pin or x_dashboard_pin, request)
+    return {"ok": True, "version": VERSION}
+
+
+@app.get("/api/summary")
+async def summary(request: Request,
+                  month: Optional[str] = Query(default=None),
+                  force: int = Query(default=0),
+                  full: int = Query(default=0),
+                  x_dashboard_pin: Optional[str] = Header(default=None)) -> dict:
+    require_pin(x_dashboard_pin, request)
+    target = month or _now().strftime("%Y-%m")
+    month_bounds(target)  # 형식 검증
+
+    manual = manual_for(target)
+    result: Dict[str, Any] = {
+        "ok": True,
+        "version": VERSION,
+        "month": target,
+        "generatedAt": _now().isoformat(timespec="seconds"),
+        "naver": {
+            "connected": False,
+            "error": None,
+            "month": None,
+            "today": None,
+            "recentOrders": [],
+            "stock": None,
+        },
+        "manual": manual,
+        "params": {"feeRate": FEE_RATE, "boxFee": BOX_FEE},
+    }
+
+    today = _now().date()
+    month_start, month_end = month_bounds(target)
+    is_current = month_start <= today < month_end
+
+    try:
+        fetched = await fetch_month(naver, target, force=bool(force), full=bool(full))
+        orders = list(fetched["orders"].values())
+        month_summary = summarize_month(target, orders, manual)
+        result["naver"]["connected"] = True
+        result["naver"]["month"] = month_summary
+        if is_current:
+            result["naver"]["today"] = summarize_today(orders, today)
+        result["naver"]["recentOrders"] = recent_orders(orders)
+        result["naver"]["cache"] = {
+            "fetchedAt": fetched.get("fetchedAt"),
+            "cached": fetched.get("cached"),
+            "fullFetch": fetched.get("fullFetch"),
+            "apiCalls": fetched.get("apiCalls"),
+            "warnings": fetched.get("warnings") or [],
+        }
+    except NaverError as exc:
+        result["naver"]["error"] = {"code": exc.code, "message": exc.message}
+        stale = CACHE.peek(target)
+        if stale and isinstance(stale.get("orders"), dict):
+            orders = list(stale["orders"].values())
+            result["naver"]["month"] = summarize_month(target, orders, manual)
+            if is_current:
+                result["naver"]["today"] = summarize_today(orders, today)
+            result["naver"]["recentOrders"] = recent_orders(orders)
+            result["naver"]["cache"] = {"fetchedAt": stale.get("fetchedAt"), "cached": True,
+                                        "stale": True, "apiCalls": 0, "warnings": []}
+
+    try:
+        stock_items = await naver.products()
+        out_of_stock = [p for p in stock_items if p.get("status") == "OUTOFSTOCK" or p.get("stock") == 0]
+        low = [p for p in stock_items if isinstance(p.get("stock"), int) and 0 < p["stock"] <= 3]
+        result["naver"]["stock"] = {
+            "items": stock_items,
+            "outOfStock": out_of_stock,
+            "lowStock": low,
+            "total": len(stock_items),
+            "checkedAt": _now().isoformat(timespec="seconds"),
+        }
+    except NaverError as exc:
+        result["naver"]["stockError"] = {"code": exc.code, "message": exc.message}
+
+    return result
+
+
+@app.get("/api/manual")
+async def get_manual(request: Request,
+                     month: Optional[str] = Query(default=None),
+                     x_dashboard_pin: Optional[str] = Header(default=None)) -> dict:
+    require_pin(x_dashboard_pin, request)
+    target = month or _now().strftime("%Y-%m")
+    month_bounds(target)
+    return {"ok": True, "month": target, "manual": manual_for(target), "all": read_manual()}
+
+
+@app.post("/api/manual")
+async def post_manual(body: ManualBody, request: Request,
+                      x_dashboard_pin: Optional[str] = Header(default=None)) -> dict:
+    require_pin(x_dashboard_pin, request)
+    month_bounds(body.month)
+    data = read_manual()
+    data[body.month] = {
+        "adCost": int(body.adCost),
+        "otherCost": int(body.otherCost),
+        "memo": body.memo.strip(),
+        "updatedAt": _now().isoformat(timespec="seconds"),
+    }
+    try:
+        _write_json(MANUAL_FILE, data)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="수기 데이터를 저장하지 못했습니다: {}".format(exc))
+    return {"ok": True, "month": body.month, "manual": manual_for(body.month)}

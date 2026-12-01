@@ -1,6 +1,8 @@
 /* ─────────────────────────────────────────────
-   RCJ 루체파파 주문현황판 — app.js
-   · 모든 숫자는 PIN으로 잠근 data.enc.json 에서만 옵니다.
+   RCJ 루체파파 주문현황판 v2 — app.js
+   · 숫자는 PIN 으로 잠근 data.enc.json(로컬 백업)과
+     내 서버(네이버 실시간) 두 곳에서 옵니다.
+   · 서버가 없거나 꺼져 있어도 로컬 데이터로 화면이 유지됩니다.
    · 이 파일에는 매출·원가·재고 수치가 들어 있지 않습니다.
    ───────────────────────────────────────────── */
 (() => {
@@ -8,13 +10,17 @@
 
   const DATA_URL = 'data.enc.json';
   const LS_TASKS = 'rcj.tasks.v1';
-  const LS_CALC = 'rcj.calc.v1';
+  const LS_API = 'rcj.api.v2';
+  const LS_MANUAL = 'rcj.manual.v1';
   const AUTO_LOCK_MS = 5 * 60 * 1000;
+  const DEFAULT_API = 'https://129-203-181-176.sslip.io';
 
   const $ = (sel) => document.querySelector(sel);
   const won = (n) => Number(n || 0).toLocaleString('ko-KR') + '원';
+  const minusWon = (n) => (Number(n || 0) ? '-' + won(n) : won(0));
   const num = (n) => Number(n || 0).toLocaleString('ko-KR');
   const digits = (v) => String(v || '').replace(/[^\d]/g, '');
+  const KST = 'Asia/Seoul';
 
   const state = {
     pin: '',
@@ -22,25 +28,49 @@
     data: null,
     tab: 'today',
     group: '전체',
-    calc: null,
     hiddenAt: 0,
-    resetArm: 0
+    month: null,
+    live: { byMonth: {}, loading: {}, error: null, at: null, stockError: null }
   };
 
   /* ── 유틸 ─────────────────────────────── */
-  const KST = 'Asia/Seoul';
+  function asDate(value) {
+    if (value instanceof Date) return value;
+    if (value === null || value === undefined || value === '') return null;
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
 
-  function todayKey(d = new Date()) {
-    const parts = new Intl.DateTimeFormat('en-CA', {
+  function todayKey(value = new Date()) {
+    const d = asDate(value) || new Date();
+    return new Intl.DateTimeFormat('en-CA', {
       timeZone: KST, year: 'numeric', month: '2-digit', day: '2-digit'
     }).format(d);
-    return parts; // YYYY-MM-DD
+  }
+
+  function monthKey(d = new Date()) {
+    return todayKey(d).slice(0, 7);
   }
 
   function koreanDate(d = new Date()) {
     return new Intl.DateTimeFormat('ko-KR', {
       timeZone: KST, month: 'long', day: 'numeric', weekday: 'short'
     }).format(d);
+  }
+
+  function hhmm(iso) {
+    const d = asDate(iso);
+    if (!d) return '';
+    return new Intl.DateTimeFormat('ko-KR', {
+      timeZone: KST, hour: '2-digit', minute: '2-digit', hour12: false
+    }).format(d);
+  }
+
+  function stampText(value) {
+    const d = asDate(value);
+    if (!d) return '—';
+    const same = todayKey(d) === todayKey();
+    return (same ? '' : new Intl.DateTimeFormat('ko-KR', { timeZone: KST, month: 'numeric', day: 'numeric' }).format(d) + ' ') + hhmm(d);
   }
 
   function dayDiff(iso) {
@@ -66,7 +96,7 @@
     el.textContent = msg;
     el.classList.add('is-on');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('is-on'), 1800);
+    toastTimer = setTimeout(() => el.classList.remove('is-on'), 2200);
   }
 
   function readLS(key, fallback) {
@@ -75,6 +105,51 @@
   }
   function writeLS(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* 저장 불가 시 무시 */ }
+  }
+
+  /* ── 서버 설정 ─────────────────────────── */
+  function apiSettings() {
+    const saved = readLS(LS_API, {});
+    return {
+      base: String(saved.base || DEFAULT_API).replace(/\/+$/, ''),
+      pin: String(saved.pin || '')
+    };
+  }
+
+  function apiPin() {
+    return apiSettings().pin || state.pin;
+  }
+
+  async function apiFetch(path, { method = 'GET', body = null, timeout = 90000 } = {}) {
+    const { base } = apiSettings();
+    if (!base) throw new Error('서버 주소가 설정되지 않았어요');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    try {
+      const res = await fetch(base + path, {
+        method,
+        headers: {
+          'X-Dashboard-Pin': apiPin(),
+          ...(body ? { 'Content-Type': 'application/json' } : {})
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: ctrl.signal,
+        cache: 'no-store'
+      });
+      let payload = null;
+      try { payload = await res.json(); } catch { /* 본문 없음 */ }
+      return { status: res.status, ok: res.ok, payload };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function describeApiError(err) {
+    if (err && err.name === 'AbortError') return '서버 응답이 너무 늦어요 (30초 넘음)';
+    if (err && /Failed to fetch|NetworkError|Load failed/i.test(String(err.message))) {
+      return '서버에 닿지 않았어요 · 주소·인증서 확인 (https)';
+    }
+    return (err && err.message) || '알 수 없는 오류';
   }
 
   /* ── 잠금 화면 ─────────────────────────── */
@@ -148,10 +223,13 @@
     try {
       const data = await decryptData(state.pin);
       state.data = data;
+      state.month = monthKey();
+      buildMonthOptions();
       renderAll();
       openApp();
       setLockMessage('');
       $('#lockSub').textContent = 'PIN 4자리를 입력해 주세요';
+      loadSummary(monthKey(), { silent: true });
     } catch (err) {
       const wrong = err && (err.name === 'OperationError' || err.name === 'DataError');
       state.pin = '';
@@ -175,6 +253,7 @@
   function lockApp() {
     state.pin = '';
     state.data = null;
+    state.live = { byMonth: {}, loading: {}, error: null, at: null, stockError: null };
     paintDots();
     setLockMessage('');
     $('#app').hidden = true;
@@ -182,100 +261,576 @@
     window.scrollTo(0, 0);
   }
 
-  /* ── 렌더 ─────────────────────────────── */
+  /* ── 로컬(암호화 백업) 렌더 ─────────────── */
   function renderAll() {
     const d = state.data;
+    if (!d) return;
     $('#brandName').textContent = d.meta.brand;
-    $('#brandSub').textContent = d.meta.tagline;
-    $('#asOf').textContent = d.meta.asOf;
-    $('#dataBasis').textContent = d.meta.dataBasis;
-    $('#syncBadge').textContent = d.meta.syncBadge;
+    $('#brandSub').textContent = d.meta.tagline || '네이버 스마트스토어 현황판';
     const foot = $('#appFoot');
-    if (foot) foot.textContent = '마지막 갱신 ' + d.meta.updatedAt + ' · 매출·재고는 마지막 실측값이에요. 갱신은 루체파파에게 “현황판 업데이트해줘”라고 말하면 돼요.';
+    if (foot) foot.textContent = '마지막 백업 ' + d.meta.updatedAt + ' · 서버가 연결되면 이 화면은 실시간 값으로 바뀝니다.';
 
-    renderHero(d);
-    renderPromo(d);
     renderTasks(d);
     renderDeadlines(d);
-    renderPerf(d);
-    initCalc(d);
-    renderStock(d);
+    renderStockLocal(d);
     renderProducts(d);
+    renderTodayFromLocal(d);
+    renderCalcFromLocal(d);
   }
 
-  function renderHero(d) {
-    const h = d.hero;
-    $('#heroCount').textContent = h.pendingCount + '건';
+  function renderTodayFromLocal(d) {
+    const h = d.hero || {};
+    $('#heroCount').textContent = (h.pendingCount ?? '—') + '건';
     $('#heroAmount').textContent = h.headlineAmount || won(h.pendingAmount);
-    $('#heroSub').textContent = h.sub;
-
-    const hero = $('#heroAmount').closest('.hero');
-    let stats = hero.querySelector('.hero__stats');
-    if (!stats) {
-      stats = document.createElement('div');
-      stats.className = 'hero__stats';
-      hero.appendChild(stats);
-    }
-    stats.textContent = '';
-    const urgent = (d.stock?.urgent?.items || []).filter((i) => Number(i.qty) === 0 || i.state === '품절').length;
-    const urgentShip = (d.tasks || []).filter((t) => t.tone === 'urgent').length;
-    [
-      ['받을 금액', won(h.pendingAmount)],
-      ['발송 임박', urgentShip + '건'],
-      ['발주 급함', urgent + '건']
-    ].forEach(([label, value]) => {
-      const box = document.createElement('div');
-      box.className = 'hero__stat';
-      const s = document.createElement('span');
-      s.textContent = label;
-      const b = document.createElement('b');
-      b.textContent = value;
-      box.append(s, b);
-      stats.appendChild(box);
-    });
-  }
-
-  function renderPromo(d) {
-    const c = d.clearance;
-    const card = $('#promoCard');
-    if (!c || !c.active) { card.hidden = true; return; }
-    card.hidden = false;
-    $('#promoKicker').textContent = c.channel + ' · 진행 중';
-    $('#promoTitle').textContent = c.title;
-    $('#promoWowTag').textContent = '와우';
-    $('#promoWowPrice').textContent = num(c.wowPrice) + '원';
-    $('#promoWowNote').textContent = c.wowNote;
-    $('#promoNormalTag').textContent = '일반';
-    $('#promoNormalPrice').textContent = num(c.normalPrice) + '원';
-    $('#promoNormalNote').textContent = c.normalNote;
-    $('#promoNote').textContent = c.note + ' · 총 ' + c.totalQty + '개';
-
-    const box = $('#promoOptions');
+    $('#heroSub').textContent = h.sub || '서버 연결 전 마지막 실측값';
+    const box = $('#todayStats');
     box.textContent = '';
-    (c.options || []).forEach((o) => {
-      const chip = document.createElement('span');
-      chip.className = 'optChip';
-      const b = document.createElement('b');
-      b.textContent = o.qty;
-      chip.append(o.name + ' ', b, '개');
-      box.appendChild(chip);
+    const stock = d.stock?.urgent?.items || [];
+    const urgent = stock.filter((i) => Number(i.qty) === 0 || i.state === '품절').length;
+    [
+      ['오늘 신규', '—'],
+      ['미출고', (h.pendingCount ?? '—') + '건'],
+      ['배송중', '—'],
+      ['품절', urgent + '건']
+    ].forEach(([label, value]) => box.appendChild(statCell(label, value)));
+    const alert = $('#oosAlert');
+    if (urgent > 0) {
+      const names = stock.filter((i) => Number(i.qty) === 0 || i.state === '품절').map((i) => i.name);
+      alert.hidden = false;
+      $('#oosTitle').textContent = '품절 ' + urgent + '개 — 채워야 해요';
+      $('#oosSub').textContent = names.slice(0, 4).join(' · ');
+    } else {
+      alert.hidden = true;
+    }
+    $('#recentNote').textContent = '서버 연결 전';
+    const list = $('#recentList');
+    list.textContent = '';
+    const empty = document.createElement('li');
+    empty.className = 'orders__empty';
+    empty.textContent = '실시간 새로고침을 누르면 최근 주문이 나와요.';
+    list.appendChild(empty);
+  }
+
+  /* ── 실시간(서버) 렌더 ─────────────────── */
+  function liveFor(month) {
+    return state.live.byMonth[month] || null;
+  }
+
+  function currentLive() {
+    return liveFor(monthKey());
+  }
+
+  async function loadSummary(month, { silent = false, force = false } = {}) {
+    if (!month || state.live.loading[month]) return;
+    state.live.loading[month] = true;
+    setLiveState('loading', month);
+    try {
+      const q = '/api/summary?month=' + encodeURIComponent(month) + (force ? '&force=1' : '');
+      const res = await apiFetch(q);
+      if (res.status === 401) throw new Error('PIN_MISMATCH');
+      if (res.status === 503) throw new Error((res.payload?.error?.message) || '서버에 네이버 키가 없어요');
+      if (!res.ok || !res.payload) throw new Error('서버 오류 (HTTP ' + res.status + ')');
+      state.live.byMonth[month] = res.payload;
+      state.live.at = new Date();
+      state.live.error = null;
+      setLiveState('ok', month);
+      renderLive();
+      if (!silent && month === state.month) toast('실시간 데이터를 받았어요');
+    } catch (err) {
+      const msg = err.message === 'PIN_MISMATCH'
+        ? '서버 PIN이 잠금 PIN과 달라요 · 설정에서 확인'
+        : describeApiError(err);
+      state.live.error = { month, message: msg };
+      setLiveState('error', month, msg);
+      if (month === monthKey()) renderTodayFromLocal(state.data);
+      if (month === state.month) renderCalcOffline();
+      if (!silent) toast('실시간 연결 실패: ' + msg);
+    } finally {
+      state.live.loading[month] = false;
+    }
+  }
+
+  function setLiveState(kind, month, message) {
+    const dot = $('#liveDot');
+    const text = $('#liveText');
+    dot.className = 'livebar__dot' + (kind === 'ok' ? ' is-ok' : kind === 'error' ? ' is-error' : ' is-loading');
+    if (kind === 'loading') {
+      text.textContent = (month === monthKey() ? '네이버에서 불러오는 중…' : month + ' 불러오는 중…');
+    } else if (kind === 'ok') {
+      const live = liveFor(month);
+      text.textContent = live?.naver?.connected
+        ? '네이버 실시간 연결됨'
+        : (live?.naver?.error ? '네이버 오류 · 백업 데이터 표시' : '연결됨');
+    } else {
+      text.textContent = '서버 연결 안 됨 · 백업 데이터';
+      text.title = message || '';
+    }
+    $('#refreshBtn').classList.toggle('is-busy', kind === 'loading');
+    $('#liveStamp').textContent = '마지막 업데이트 ' + (state.live.at ? stampText(state.live.at) : '—');
+  }
+
+  function renderLive() {
+    renderTodayLive();
+    renderCalc();
+    renderStockLive();
+  }
+
+  function renderTodayLive() {
+    const live = currentLive();
+    if (!live || !live.naver) return;
+    const nav = live.naver;
+    const today = nav.today;
+    const month = nav.month;
+
+    if (today) {
+      $('#heroCount').textContent = today.unshipped + '건';
+      $('#heroAmount').textContent = won(today.pendingAmount);
+      $('#heroSub').textContent = '오늘 신규 ' + today.newOrders + '건 · 배송중 ' + today.shipping + '건' +
+        (today.canceled ? ' · 취소 ' + today.canceled + '건' : '');
+    }
+
+    const box = $('#todayStats');
+    box.textContent = '';
+    const cells = today
+      ? [
+          ['오늘 신규', today.newOrders + '건', today.newRevenue ? won(today.newRevenue) : ''],
+          ['미출고', today.unshipped + '건', '발송 대기'],
+          ['배송중', today.shipping + '건', ''],
+          ['취소·반품', today.canceled + '건', '']
+        ]
+      : [
+          ['이번 달 주문', (month?.orderCount ?? 0) + '건', ''],
+          ['이번 달 매출', won(month?.revenue || 0), ''],
+          ['품절', (nav.stock?.outOfStock?.length || 0) + '건', ''],
+          ['최근 갱신', hhmm(live.generatedAt) || '—', '']
+        ];
+    cells.forEach(([label, value, sub]) => box.appendChild(statCell(label, value, sub)));
+
+    // 품절 알림
+    const oos = nav.stock?.outOfStock || [];
+    const alert = $('#oosAlert');
+    if (oos.length) {
+      alert.hidden = false;
+      $('#oosTitle').textContent = '품절 ' + oos.length + '개 — 채워야 해요';
+      $('#oosSub').textContent = oos.slice(0, 4).map((p) => p.productName).join(' · ');
+    } else if (nav.stock) {
+      alert.hidden = true;
+    }
+
+    // 최근 주문
+    const list = $('#recentList');
+    list.textContent = '';
+    const recent = nav.recentOrders || [];
+    $('#recentNote').textContent = nav.cache?.fetchedAt ? hhmm(nav.cache.fetchedAt) + ' 기준' : '';
+    if (!recent.length) {
+      const li = document.createElement('li');
+      li.className = 'orders__empty';
+      li.textContent = nav.connected ? '이번 달 주문이 아직 없어요.' : '주문 데이터를 못 받았어요.';
+      list.appendChild(li);
+    }
+    recent.slice(0, 6).forEach((o) => {
+      const li = document.createElement('li');
+      const canceled = ['CANCELED', 'RETURNED', 'EXCHANGED'].includes(o.status);
+      li.className = 'order' + (canceled ? ' order--cancel' : '');
+      const body = document.createElement('div');
+      body.className = 'order__body';
+      const name = document.createElement('p');
+      name.className = 'order__name';
+      name.textContent = o.productName + (Number(o.quantity) > 1 ? ' × ' + o.quantity : '');
+      const meta = document.createElement('p');
+      meta.className = 'order__meta';
+      meta.textContent = (hhmm(o.paymentDate) || '') + ' · ' + (o.orderId ? '주문 ' + o.orderId : '');
+      body.append(name, meta);
+      const right = document.createElement('div');
+      right.className = 'order__right';
+      const amount = document.createElement('b');
+      amount.className = 'order__amount';
+      amount.textContent = won(o.amount);
+      const pill = document.createElement('span');
+      pill.className = 'order__status status--' + statusTone(o.status);
+      pill.textContent = o.statusLabel || o.status || '';
+      right.append(amount, pill);
+      li.append(body, right);
+      list.appendChild(li);
     });
-    tickPromo();
   }
 
-  function tickPromo() {
-    const c = state.data?.clearance;
-    if (!c) return;
-    const el = $('#promoTimer');
-    const left = Date.parse(c.end) - Date.now();
-    if (left <= 0) { el.textContent = '종료'; return; }
-    const totalMin = Math.floor(left / 60000);
-    const days = Math.floor(totalMin / 1440);
-    const hours = Math.floor((totalMin % 1440) / 60);
-    const mins = totalMin % 60;
-    el.textContent = days > 0 ? days + '일 ' + hours + '시간' : hours + '시간 ' + mins + '분';
+  function statusTone(status) {
+    if (['PAYMENT_WAIT', 'PAYED', 'PREPARING', 'ACCEPT'].includes(status)) return 'wait';
+    if (['DISPATCHED', 'DELIVERING'].includes(status)) return 'ship';
+    if (['DELIVERED', 'PURCHASE_DECIDED'].includes(status)) return 'done';
+    if (['CANCELED', 'RETURNED', 'EXCHANGED'].includes(status)) return 'cancel';
+    return 'etc';
   }
 
+  function statCell(label, value, sub) {
+    const cell = document.createElement('div');
+    cell.className = 'stat';
+    const l = document.createElement('span');
+    l.className = 'stat__label';
+    l.textContent = label;
+    const v = document.createElement('b');
+    v.className = 'stat__value';
+    v.textContent = value;
+    cell.append(l, v);
+    if (sub) {
+      const s = document.createElement('span');
+      s.className = 'stat__sub';
+      s.textContent = sub;
+      cell.appendChild(s);
+    }
+    return cell;
+  }
+
+  /* ── 정산 ─────────────────────────────── */
+  function buildMonthOptions() {
+    const sel = $('#monthSelect');
+    if (!sel) return;
+    const now = new Date();
+    sel.textContent = '';
+    for (let i = 0; i < 12; i += 1) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const key = monthKey(d);
+      const opt = document.createElement('option');
+      opt.value = key;
+      opt.textContent = d.getFullYear() + '년 ' + (d.getMonth() + 1) + '월' + (i === 0 ? ' (이번 달)' : '');
+      sel.appendChild(opt);
+    }
+    sel.value = state.month || monthKey();
+    sel.onchange = () => {
+      state.month = sel.value;
+      const cached = liveFor(state.month);
+      if (cached) {
+        renderCalc();
+        setLiveState(cached.naver?.connected ? 'ok' : 'error', state.month);
+        $('#liveStamp').textContent = '마지막 업데이트 ' + (state.live.at ? stampText(state.live.at) : '—');
+      } else {
+        renderCalcOffline();
+        loadSummary(state.month, { silent: true });
+      }
+    };
+  }
+
+  function renderCalcFromLocal(d) {
+    const cfg = d.calculator || {};
+    const boxFee = cfg.boxFee || 3000;
+    $('#monthConn').textContent = '서버 연결 전';
+    $('#monthNet').textContent = '—';
+    $('#monthNetSub').textContent = '실시간 새로고침을 누르면 이번 달 순수익이 계산됩니다';
+    const ledger = $('#ledger');
+    ledger.textContent = '';
+    [['네이버 매출', '—'], ['판매 수수료 5.6%', '—'], ['택배비 ' + num(boxFee) + '원/건', '—'], ['광고비', '—'], ['기타 지출', '—']]
+      .forEach(([label, value]) => ledger.appendChild(ledgerRow(label, value)));
+    $('#monthNote').textContent = '수수료·택배비 기준은 서버 .env 에서 바꿀 수 있어요.';
+    setManualInputs({ adCost: 0, otherCost: 0 });
+    $('#manualStatus').textContent = '—';
+    $('#topProductBlock').hidden = true;
+  }
+
+  function renderCalcOffline() {
+    $('#monthConn').textContent = '서버 연결 안 됨';
+    const prev = state.data?.calculator || {};
+    $('#monthNet').textContent = '—';
+    $('#monthNetSub').textContent = (state.live.error?.message || '서버에 연결되면 계산됩니다.');
+    const ledger = $('#ledger');
+    ledger.textContent = '';
+    [['네이버 매출', '—'], ['판매 수수료 5.6%', '—'], ['택배비 ' + num(prev.boxFee || 3000) + '원/건', '—'], ['광고비', '—'], ['기타 지출', '—']]
+      .forEach(([label, value]) => ledger.appendChild(ledgerRow(label, value)));
+  }
+
+  function renderCalc() {
+    const live = liveFor(state.month);
+    if (!live || !live.naver) { renderCalcOffline(); return; }
+    const nav = live.naver;
+    const m = nav.month;
+    const stock = state.data?.calculator || {};
+    const boxFee = live.params?.boxFee ?? stock.boxFee ?? 3000;
+    const feeRate = live.params?.feeRate ?? 0.056;
+
+    $('#monthConn').textContent = nav.connected
+      ? (nav.cache?.stale ? '이전 값 · ' : '') + (hhmm(nav.cache?.fetchedAt) || '—') + ' 기준'
+      : '네이버 오류';
+
+    if (!m) {
+      renderCalcOffline();
+      return;
+    }
+
+    const net = m.netProfit;
+    const netEl = $('#monthNet');
+    netEl.textContent = won(net);
+    netEl.classList.toggle('is-negative', net < 0);
+    $('#monthNetSub').textContent = '주문 ' + m.orderCount + '건 · 매출 ' + won(m.revenue) +
+      (m.canceledCount ? ' · 취소 ' + m.canceledCount + '건 제외' : '');
+
+    const ledger = $('#ledger');
+    ledger.textContent = '';
+    ledger.appendChild(ledgerRow('네이버 매출', won(m.revenue), m.orderCount + '건', 'plus'));
+    ledger.appendChild(ledgerRow('판매 수수료 ' + (feeRate * 100).toFixed(1) + '%', minusWon(m.fee), '', 'minus'));
+    ledger.appendChild(ledgerRow('택배비 ' + num(boxFee) + '원 × ' + m.boxCount, minusWon(m.boxFee), '', 'minus'));
+    ledger.appendChild(ledgerRow('광고비', minusWon(m.adCost), m.adCost ? '직접 입력' : '입력 전', 'minus'));
+    ledger.appendChild(ledgerRow('기타 지출', minusWon(m.otherCost), '', 'minus'));
+    if (m.costOfGoods !== null && m.costOfGoods !== undefined) {
+      ledger.appendChild(ledgerRow('상품 원가', minusWon(m.costOfGoods), 'costs.json 기준', 'minus'));
+    }
+    ledger.appendChild(ledgerRow('실제 순수익', won(net), '', 'total'));
+
+    const notes = [];
+    notes.push('정산예정액(수수료 차감 후) ' + won(m.settleEstimate));
+    notes.push('건당 평균 ' + won(m.averageOrderValue));
+    if (m.unmatchedProducts?.length) {
+      notes.push('원가 미등록: ' + m.unmatchedProducts.slice(0, 3).map((p) => p.name).join(', '));
+    }
+    if (nav.cache?.stale) notes.push('네이버 응답이 없어 이전에 받은 값이에요');
+    (nav.cache?.warnings || []).slice(0, 2).forEach((w) => notes.push(w));
+    $('#monthNote').textContent = notes.join(' · ');
+
+    setManualInputs(live.manual || { adCost: m.adCost, otherCost: m.otherCost });
+    const upd = live.manual?.updatedAt ? stampText(live.manual.updatedAt) : null;
+    $('#manualStatus').textContent = upd ? '서버에 저장됨 · ' + upd : '입력하면 서버에 저장돼요';
+
+    const tops = (m.byProduct || []).filter((p) => p.revenue > 0).slice(0, 5);
+    const block = $('#topProductBlock');
+    block.hidden = tops.length === 0;
+    const ul = $('#topProducts');
+    ul.textContent = '';
+    tops.forEach((p, i) => {
+      const li = document.createElement('li');
+      li.className = 'rank__item';
+      const rank = document.createElement('span');
+      rank.className = 'rank__no';
+      rank.textContent = String(i + 1);
+      const name = document.createElement('span');
+      name.className = 'rank__name';
+      name.textContent = p.name;
+      const qty = document.createElement('span');
+      qty.className = 'rank__qty';
+      qty.textContent = p.quantity + '개';
+      const money = document.createElement('b');
+      money.className = 'rank__money';
+      money.textContent = won(p.revenue);
+      li.append(rank, name, qty, money);
+      ul.appendChild(li);
+    });
+  }
+
+  function ledgerRow(label, value, sub, tone) {
+    const row = document.createElement('li');
+    row.className = 'ledger__row' + (tone ? ' ledger__row--' + tone : '');
+    const l = document.createElement('span');
+    l.className = 'ledger__label';
+    l.textContent = label;
+    const v = document.createElement('b');
+    v.className = 'ledger__value';
+    v.textContent = value;
+    row.append(l, v);
+    if (sub) {
+      const s = document.createElement('span');
+      s.className = 'ledger__sub';
+      s.textContent = sub;
+      row.appendChild(s);
+    }
+    return row;
+  }
+
+  function setManualInputs(manual) {
+    const ad = $('#adCost');
+    const other = $('#otherCost');
+    ad.value = manual.adCost ? num(manual.adCost) : '';
+    other.value = manual.otherCost ? num(manual.otherCost) : '';
+  }
+
+  function bindManualInputs() {
+    ['adCost', 'otherCost'].forEach((id) => {
+      const el = $('#' + id);
+      el.addEventListener('input', () => {
+        const raw = digits(el.value);
+        const atEnd = el.selectionStart === el.value.length;
+        el.value = raw ? num(raw) : '';
+        if (atEnd) { try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* noop */ } }
+        $('#manualStatus').textContent = '저장 전';
+      });
+    });
+  }
+
+  async function saveManual() {
+    const month = state.month || monthKey();
+    const adCost = Number(digits($('#adCost').value) || 0);
+    const otherCost = Number(digits($('#otherCost').value) || 0);
+    const btn = $('#manualSave');
+    btn.disabled = true;
+    $('#manualStatus').textContent = '저장 중…';
+    const local = readLS(LS_MANUAL, {});
+    local[month] = { adCost, otherCost, savedAt: new Date().toISOString(), server: false };
+    writeLS(LS_MANUAL, local);
+
+    const applyLocal = () => {
+      const live = liveFor(month);
+      if (live?.naver?.month) {
+        const m = live.naver.month;
+        m.adCost = adCost;
+        m.otherCost = otherCost;
+        m.netProfit = m.revenue - m.fee - m.boxFee - adCost - otherCost - (m.costOfGoods || 0);
+        live.manual = { ...(live.manual || {}), adCost, otherCost, month };
+        renderCalc();
+      }
+    };
+
+    try {
+      const res = await apiFetch('/api/manual', { method: 'POST', body: { month, adCost, otherCost, memo: '' }, timeout: 20000 });
+      if (res.status === 401) throw new Error('PIN_MISMATCH');
+      if (!res.ok) throw new Error('서버 오류 (HTTP ' + res.status + ')');
+      const saved = readLS(LS_MANUAL, {});
+      saved[month] = { adCost, otherCost, savedAt: new Date().toISOString(), server: true };
+      writeLS(LS_MANUAL, saved);
+      applyLocal();
+      $('#manualStatus').textContent = '서버에 저장됨 · ' + stampText(new Date());
+      toast('광고비·기타 지출을 서버에 저장했어요');
+    } catch (err) {
+      applyLocal();
+      const msg = err.message === 'PIN_MISMATCH' ? '서버 PIN 불일치' : describeApiError(err);
+      $('#manualStatus').textContent = '폰에만 저장됨 (' + msg + ')';
+      toast('서버 저장 실패 · 폰에 저장했어요');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* ── 재고 ─────────────────────────────── */
+  function renderStockLive() {
+    const live = currentLive();
+    const box = $('#stockList');
+    if (!live?.naver?.stock) { return; }
+    const stock = live.naver.stock;
+    const items = [...(stock.items || [])].sort((a, b) => {
+      const rank = (p) => (p.status === 'OUTOFSTOCK' ? 0 : (typeof p.stock === 'number' && p.stock <= 3 ? 1 : 2));
+      const d = rank(a) - rank(b);
+      if (d !== 0) return d;
+      return String(a.productName).localeCompare(String(b.productName), 'ko');
+    });
+
+    box.textContent = '';
+    const head = document.createElement('div');
+    head.className = 'stockHead';
+    const title = document.createElement('h2');
+    title.className = 'stockHead__title';
+    title.textContent = '네이버 실시간 재고';
+    const meta = document.createElement('p');
+    meta.className = 'stockHead__meta';
+    const selling = items.filter((p) => p.status === 'SALE').length;
+    const oos = items.filter((p) => p.status === 'OUTOFSTOCK' || p.stock === 0).length;
+    meta.textContent = '판매중 ' + selling + ' · 품절 ' + oos + ' · 전체 ' + items.length +
+      (stock.checkedAt ? ' · ' + hhmm(stock.checkedAt) + ' 확인' : '');
+    head.append(title, meta);
+
+    const list = document.createElement('div');
+    list.className = 'stockItems';
+    items.forEach((p) => {
+      const row = document.createElement('div');
+      row.className = 'stockItem' + (p.status === 'OUTOFSTOCK' || p.stock === 0 ? ' is-oos' : '');
+      const qty = document.createElement('div');
+      qty.className = 'stockItem__qty';
+      const n = document.createElement('span');
+      n.className = 'stockItem__num';
+      n.textContent = p.stock === null || p.stock === undefined ? '?' : String(p.stock);
+      const u = document.createElement('span');
+      u.className = 'stockItem__unit';
+      u.textContent = '개';
+      qty.append(n, u);
+
+      const body = document.createElement('div');
+      body.className = 'stockItem__body';
+      const top = document.createElement('div');
+      top.className = 'stockItem__top';
+      const name = document.createElement('span');
+      name.className = 'stockItem__name';
+      name.textContent = p.productName;
+      const st = document.createElement('span');
+      st.className = 'stockItem__state' + (p.status === 'OUTOFSTOCK' ? ' is-oos' : '');
+      st.textContent = p.statusLabel;
+      top.append(name, st);
+      const note = document.createElement('p');
+      note.className = 'stockItem__note';
+      note.textContent = [p.salePrice ? num(p.salePrice) + '원' : '', p.stock !== null && p.stock <= 3 && p.stock > 0 ? '재고 적음' : '']
+        .filter(Boolean).join(' · ');
+      body.append(top, note);
+      row.append(qty, body);
+      list.appendChild(row);
+    });
+
+    box.append(head, list);
+  }
+
+  function renderStockLocal(d) {
+    const box = $('#stockList');
+    box.textContent = '';
+    const groups = [['urgent', '🔴'], ['holding', '🟡'], ['made', '🟢']];
+    groups.forEach(([key, icon]) => {
+      const g = d.stock?.[key];
+      if (!g) return;
+      const wrap = document.createElement('section');
+      wrap.className = 'stockGroup stockGroup--' + key;
+      const head = document.createElement('div');
+      head.className = 'stockGroup__head';
+      const badge = document.createElement('span');
+      badge.className = 'stockGroup__badge';
+      badge.textContent = icon;
+      const title = document.createElement('h2');
+      title.className = 'stockGroup__title';
+      title.textContent = g.title;
+      const count = document.createElement('span');
+      count.className = 'stockGroup__count';
+      count.textContent = g.items.length + '개 항목';
+      head.append(badge, title, count);
+
+      const items = document.createElement('div');
+      items.className = 'stockItems';
+      g.items.forEach((it) => {
+        const row = document.createElement('div');
+        row.className = 'stockItem';
+        const qty = document.createElement('div');
+        qty.className = 'stockItem__qty';
+        const n = document.createElement('span');
+        n.className = 'stockItem__num';
+        n.textContent = it.qty;
+        qty.appendChild(n);
+        if (it.unit) {
+          const u = document.createElement('span');
+          u.className = 'stockItem__unit';
+          u.textContent = it.unit;
+          qty.appendChild(u);
+        }
+        const body = document.createElement('div');
+        body.className = 'stockItem__body';
+        const top = document.createElement('div');
+        top.className = 'stockItem__top';
+        const name = document.createElement('span');
+        name.className = 'stockItem__name';
+        name.textContent = it.name;
+        const chan = document.createElement('span');
+        chan.className = 'chanPill chanPill--' + channelKey(it.channel);
+        chan.textContent = it.channel;
+        const st = document.createElement('span');
+        st.className = 'stockItem__state';
+        st.textContent = it.state;
+        top.append(name, chan, st);
+        const note = document.createElement('p');
+        note.className = 'stockItem__note';
+        note.textContent = it.note;
+        body.append(top, note);
+        row.append(qty, body);
+        items.appendChild(row);
+      });
+      wrap.append(head, items);
+      box.appendChild(wrap);
+    });
+  }
+
+  function channelKey(name) {
+    return ({ '네이버': 'naver', '쿠팡': 'coupang', '공방': 'craft', '위탁': 'consign' })[name] || 'etc';
+  }
+
+  /* ── 할 일 / 기한 ─────────────────────── */
   function renderTasks(d) {
     const list = $('#taskList');
     const done = readLS(LS_TASKS, {});
@@ -360,247 +915,6 @@
     });
   }
 
-  function renderPerf(d) {
-    const p = d.performance;
-    $('#perfNote').textContent = p.note;
-    const box = $('#perfList');
-    box.textContent = '';
-    ['naver', 'coupang'].forEach((key) => {
-      const ch = p[key];
-      if (!ch) return;
-      const row = document.createElement('div');
-      row.className = 'perf__row';
-      const title = document.createElement('p');
-      title.className = 'perf__title';
-      title.textContent = ch.title;
-      const table = document.createElement('div');
-      table.className = 'perf__table';
-      ch.rows.forEach((r) => {
-        const line = document.createElement('div');
-        line.className = 'perf__line';
-        const l = document.createElement('span');
-        l.textContent = r.label;
-        const v = document.createElement('b');
-        v.textContent = r.value;
-        line.append(l, v);
-        table.appendChild(line);
-      });
-      row.append(title, table);
-      box.appendChild(row);
-    });
-    if (p.today) {
-      const t = document.createElement('p');
-      t.className = 'perf__today';
-      t.textContent = p.today;
-      box.appendChild(t);
-    }
-  }
-
-  /* ── 계산기 ───────────────────────────── */
-  function initCalc(d) {
-    const cfg = d.calculator;
-    const store = readLS(LS_CALC, {});
-    const today = todayKey();
-    const saved = store[today] || {};
-    state.calc = {
-      naverCount: saved.naverCount || '',
-      naverAmount: saved.naverAmount || '',
-      coupangCount: saved.coupangCount || '',
-      coupangAmount: saved.coupangAmount || '',
-      boxCount: saved.boxCount || ''
-    };
-    state.boxFee = cfg.boxFee;
-
-    const naver = cfg.channels.find((c) => c.id === 'naver');
-    const coupang = cfg.channels.find((c) => c.id === 'coupang');
-
-    $('#calcNaverName').textContent = naver.name;
-    $('#calcNaverFee').textContent = '수수료 ' + naver.feeLabel;
-    $('#calcCoupangName').textContent = coupang.name;
-    $('#calcCoupangFee').textContent = '수수료 ' + coupang.feeLabel;
-    $('#calcBoxFee').textContent = '박스당 ' + num(cfg.boxFee) + '원';
-    $('#boxFeeNote').textContent = cfg.boxFeeNote;
-    $('#costNote').textContent = cfg.costNote;
-    $('#calcDate').textContent = koreanDate() + ' 기록';
-
-    const fields = [
-      ['naverCount', 'count'],
-      ['naverAmount', 'amount'],
-      ['coupangCount', 'count'],
-      ['coupangAmount', 'amount'],
-      ['boxCount', 'count']
-    ];
-    fields.forEach(([id, kind]) => {
-      const el = document.getElementById(id);
-      el.value = state.calc[id] ? (kind === 'amount' ? num(state.calc[id]) : state.calc[id]) : '';
-      el.oninput = () => {
-        const raw = digits(el.value);
-        state.calc[id] = raw;
-        if (kind === 'amount') {
-          const atEnd = el.selectionStart === el.value.length;
-          el.value = raw ? num(raw) : '';
-          if (atEnd) moveCaretToEnd(el);
-        }
-        persistCalc();
-        computeCalc();
-      };
-      el.onfocus = () => setTimeout(() => moveCaretToEnd(el), 0);
-    });
-
-    const resetBtn = $('#calcReset');
-    resetBtn.onclick = () => {
-      const now = Date.now();
-      if (now - state.resetArm > 3500) {
-        state.resetArm = now;
-        resetBtn.textContent = '한 번 더 누르면 지워요';
-        setTimeout(() => { resetBtn.textContent = '오늘 기록 지우기'; }, 3500);
-        return;
-      }
-      state.resetArm = 0;
-      state.calc = { naverCount: '', naverAmount: '', coupangCount: '', coupangAmount: '', boxCount: '' };
-      fields.forEach(([id, kind]) => {
-        const el = document.getElementById(id);
-        el.value = '';
-        el.dataset.kind = kind;
-      });
-      const all = readLS(LS_CALC, {});
-      delete all[today];
-      writeLS(LS_CALC, all);
-      resetBtn.textContent = '오늘 기록 지우기';
-      computeCalc();
-      toast('오늘 기록을 지웠어요');
-    };
-
-    computeCalc();
-    $('#calcSaved').textContent = Object.values(state.calc).some(Boolean) ? '자동 저장됨 · ' + koreanDate() : '입력하면 자동 저장';
-  }
-
-  let persistTimer = 0;
-  function moveCaretToEnd(el) {
-    try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* number 입력은 지원 안 함 */ }
-  }
-  function persistCalc() {
-    $('#calcSaved').textContent = '저장 중…';
-    clearTimeout(persistTimer);
-    persistTimer = setTimeout(() => {
-      const all = readLS(LS_CALC, {});
-      all[todayKey()] = state.calc;
-      // 오래된 기록은 35일치만 남깁니다.
-      const cutoff = new Date(Date.now() - 35 * 86400000);
-      const cutoffKey = new Intl.DateTimeFormat('en-CA', { timeZone: KST, year: 'numeric', month: '2-digit', day: '2-digit' }).format(cutoff);
-      Object.keys(all).forEach((k) => { if (k < cutoffKey) delete all[k]; });
-      writeLS(LS_CALC, all);
-      $('#calcSaved').textContent = '자동 저장됨 · ' + koreanDate();
-    }, 220);
-  }
-
-  function computeCalc() {
-    const c = state.calc || {};
-    const cfg = state.data?.calculator;
-    if (!cfg) return;
-    const naverRate = cfg.channels.find((x) => x.id === 'naver').feeRate;
-    const coupangRate = cfg.channels.find((x) => x.id === 'coupang').feeRate;
-
-    const revenue = Number(c.naverAmount || 0) + Number(c.coupangAmount || 0);
-    const fee = Number(c.naverAmount || 0) * naverRate + Number(c.coupangAmount || 0) * coupangRate;
-    const box = Number(c.boxCount || 0) * cfg.boxFee;
-    const net = revenue - fee - box;
-
-    $('#sumRevenue').textContent = won(Math.round(revenue));
-    $('#sumFee').textContent = '-' + won(Math.round(fee));
-    $('#sumBox').textContent = '-' + won(Math.round(box));
-    const netEl = $('#sumNet');
-    if (netEl) {
-      netEl.textContent = won(Math.round(net));
-      netEl.style.color = net < 0 ? '#ffb4ab' : '';
-    }
-    const mini = $('#calcMiniNet');
-    if (mini) {
-      mini.textContent = won(Math.round(net));
-      mini.style.color = net < 0 ? '#ffb4ab' : '';
-    }
-  }
-
-  /* ── 재고 ─────────────────────────────── */
-  function renderStock(d) {
-    const box = $('#stockList');
-    box.textContent = '';
-    const groups = [
-      ['urgent', '🔴'],
-      ['holding', '🟡'],
-      ['made', '🟢']
-    ];
-    groups.forEach(([key, icon]) => {
-      const g = d.stock[key];
-      if (!g) return;
-      const wrap = document.createElement('section');
-      wrap.className = 'stockGroup stockGroup--' + key;
-
-      const head = document.createElement('div');
-      head.className = 'stockGroup__head';
-      const badge = document.createElement('span');
-      badge.className = 'stockGroup__badge';
-      badge.textContent = icon;
-      const title = document.createElement('h2');
-      title.className = 'stockGroup__title';
-      title.textContent = g.title;
-      const count = document.createElement('span');
-      count.className = 'stockGroup__count';
-      count.textContent = g.items.length + '개 항목';
-      head.append(badge, title, count);
-
-      const items = document.createElement('div');
-      items.className = 'stockItems';
-      g.items.forEach((it) => {
-        const row = document.createElement('div');
-        row.className = 'stockItem';
-
-        const qty = document.createElement('div');
-        qty.className = 'stockItem__qty';
-        const n = document.createElement('span');
-        n.className = 'stockItem__num';
-        n.textContent = it.qty;
-        qty.appendChild(n);
-        if (it.unit) {
-          const u = document.createElement('span');
-          u.className = 'stockItem__unit';
-          u.textContent = it.unit;
-          qty.appendChild(u);
-        }
-
-        const body = document.createElement('div');
-        body.className = 'stockItem__body';
-        const top = document.createElement('div');
-        top.className = 'stockItem__top';
-        const name = document.createElement('span');
-        name.className = 'stockItem__name';
-        name.textContent = it.name;
-        const chan = document.createElement('span');
-        chan.className = 'chanPill chanPill--' + channelKey(it.channel);
-        chan.textContent = it.channel;
-        const st = document.createElement('span');
-        st.className = 'stockItem__state';
-        st.textContent = it.state;
-        top.append(name, chan, st);
-
-        const note = document.createElement('p');
-        note.className = 'stockItem__note';
-        note.textContent = it.note;
-
-        body.append(top, note);
-        row.append(qty, body);
-        items.appendChild(row);
-      });
-
-      wrap.append(head, items);
-      box.appendChild(wrap);
-    });
-  }
-
-  function channelKey(name) {
-    return ({ '네이버': 'naver', '쿠팡': 'coupang', '공방': 'craft', '위탁': 'consign' })[name] || 'etc';
-  }
-
   /* ── 마진 ─────────────────────────────── */
   function renderProducts(d) {
     const chips = $('#marginChips');
@@ -627,7 +941,6 @@
       .forEach((p) => {
         const card = document.createElement('article');
         card.className = 'product';
-
         const head = document.createElement('div');
         head.className = 'product__head';
         const name = document.createElement('h3');
@@ -645,11 +958,10 @@
           cell('원가', p.cost, p.cost === '미확인' ? '' : '원', false),
           cell('예상 순마진', p.margin, p.margin.includes('%') || p.margin === '미확인' ? '' : '원', true, p.margin === '미확인')
         );
-
-        const notes = [p.priceNote, p.costNote, p.marginNote].filter(Boolean);        const note = document.createElement('p');
+        const notes = [p.priceNote, p.costNote, p.marginNote].filter(Boolean);
+        const note = document.createElement('p');
         note.className = 'product__note';
         note.textContent = notes.join(' · ');
-
         card.append(head, grid, note);
         list.appendChild(card);
       });
@@ -679,8 +991,65 @@
     state.tab = tab;
     document.querySelectorAll('.tabpanel').forEach((p) => { p.hidden = p.id !== 'tab-' + tab; });
     document.querySelectorAll('.tabbar__btn').forEach((b) => b.classList.toggle('is-active', b.dataset.tab === tab));
-    $('#calcMini').hidden = tab !== 'calc';
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (tab === 'calc' && state.month) {
+      const cached = liveFor(state.month);
+      if (cached) renderCalc();
+      else loadSummary(state.month, { silent: true });
+    }
+  }
+
+  /* ── 설정 시트 ─────────────────────────── */
+  function openSettings() {
+    const s = apiSettings();
+    $('#apiBase').value = s.base;
+    $('#apiPin').value = s.pin;
+    $('#apiTestResult').textContent = '연결 테스트를 눌러 확인해 보세요.';
+    $('#settingsSheet').hidden = false;
+  }
+
+  function closeSettings() {
+    $('#settingsSheet').hidden = true;
+  }
+
+  async function testApi() {
+    const base = ($('#apiBase').value || '').trim().replace(/\/+$/, '');
+    const pin = ($('#apiPin').value || '').trim() || state.pin;
+    const out = $('#apiTestResult');
+    if (!/^https?:\/\//.test(base)) { out.textContent = '주소는 https:// 로 시작해야 해요.'; return; }
+    out.textContent = '확인 중…';
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
+    try {
+      const health = await fetch(base + '/api/health', { signal: ctrl.signal, cache: 'no-store' });
+      const h = await health.json();
+      if (!health.ok) throw new Error('health HTTP ' + health.status);
+      const res = await fetch(base + '/api/verify-pin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin }),
+        signal: ctrl.signal
+      });
+      if (res.status === 401) { out.textContent = '서버는 살아 있는데 PIN이 달라요.'; return; }
+      if (!res.ok) throw new Error('verify HTTP ' + res.status);
+      const keys = h.naver?.configured ? '네이버 키 설정됨' : '네이버 키 없음';
+      out.textContent = '연결 성공 · v' + (h.version || '?') + ' · ' + keys;
+    } catch (err) {
+      out.textContent = '연결 실패 · ' + describeApiError(err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function saveApi() {
+    const base = ($('#apiBase').value || '').trim().replace(/\/+$/, '');
+    const pin = ($('#apiPin').value || '').trim();
+    if (base && !/^https?:\/\//.test(base)) { toast('주소는 https:// 로 시작해야 해요'); return; }
+    writeLS(LS_API, { base: base || DEFAULT_API, pin });
+    closeSettings();
+    state.live = { byMonth: {}, loading: {}, error: null, at: null, stockError: null };
+    toast('서버 설정을 저장했어요');
+    if (state.pin) loadSummary(state.month || monthKey(), { silent: false });
   }
 
   /* ── 이벤트 ───────────────────────────── */
@@ -706,9 +1075,37 @@
       toast('잠갔어요');
     });
 
+    $('#refreshBtn').addEventListener('click', async () => {
+      const months = new Set([state.month || monthKey(), monthKey()]);
+      for (const m of months) {
+        await loadSummary(m, { silent: true, force: true });
+      }
+      const ok = !state.live.error;
+      toast(ok ? '실시간 새로고침 완료 · ' + stampText(new Date()) : '새로고침 실패: ' + (state.live.error?.message || ''));
+    });
+
     document.querySelectorAll('.tabbar__btn').forEach((b) => {
       b.addEventListener('click', () => switchTab(b.dataset.tab));
     });
+
+    document.querySelectorAll('[data-goto]').forEach((b) => {
+      b.addEventListener('click', () => switchTab(b.dataset.goto));
+    });
+
+    $('#settingsBtn').addEventListener('click', openSettings);
+    $('#useDefault').addEventListener('click', () => {
+      $('#apiBase').value = DEFAULT_API;
+      $('#apiTestResult').textContent = '주소를 넣었어요. 연결 테스트를 눌러 보세요.';
+    });
+    $('#liveBar').addEventListener('click', (e) => {
+      if (e.target.closest('#refreshBtn')) return;
+      if (state.live.error) openSettings();
+    });
+    document.querySelectorAll('[data-close]').forEach((el) => el.addEventListener('click', closeSettings));
+    $('#apiTest').addEventListener('click', testApi);
+    $('#apiSave').addEventListener('click', saveApi);
+    $('#manualSave').addEventListener('click', saveManual);
+    bindManualInputs();
 
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
@@ -717,8 +1114,6 @@
         lockApp();
       }
     });
-
-    setInterval(() => { if (state.data) tickPromo(); }, 30000);
 
     if ('serviceWorker' in navigator && location.protocol === 'https:') {
       window.addEventListener('load', () => {
@@ -731,7 +1126,6 @@
   paintDots();
   $('#tab-today').hidden = false;
 
-  // file:// 이나 http:// 에서는 Web Crypto 가 막힙니다.
   if (!window.isSecureContext || !window.crypto?.subtle) {
     $('#lockSub').textContent = '보안 연결(https)에서만 열 수 있어요';
     setLockMessage('이 주소는 암호화를 풀 수 없어요. GitHub Pages 같은 https 주소로 열어 주세요.');

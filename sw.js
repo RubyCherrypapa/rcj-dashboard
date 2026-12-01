@@ -1,6 +1,7 @@
-/* RCJ 루체파파 주문현황판 — 오프라인 껍데기 캐시
-   data.enc.json 은 암호문이라 캐시해도 안전합니다. */
-const CACHE = 'rcj-dashboard-v1';
+/* RCJ 루체파파 주문현황판 — 오프라인 껍데기 캐시 (v2)
+   · 화면 파일은 네트워크 우선(업데이트가 바로 반영), 실패 시 캐시로 엽니다.
+   · data.enc.json 은 암호문이라 캐시해도 안전합니다. */
+const CACHE = 'rcj-dashboard-v2';
 const SHELL = [
   './',
   './index.html',
@@ -26,28 +27,18 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  if (url.origin !== location.origin) return;
-
-  if (url.pathname.endsWith('data.enc.json')) {
-    event.respondWith(
-      fetch(event.request)
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(event.request, copy));
-          return res;
-        })
-        .catch(() => caches.match(event.request))
-    );
-    return;
-  }
+  if (url.origin !== location.origin) return; // 중계 서버 호출은 건드리지 않습니다.
+  if (event.request.method !== 'GET') return;
 
   event.respondWith(
-    caches.match(event.request).then((hit) => hit || fetch(event.request).then((res) => {
-      if (res.ok && event.request.method === 'GET') {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(event.request, copy));
-      }
-      return res;
-    }))
+    fetch(event.request)
+      .then((res) => {
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(event.request, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(event.request).then((hit) => hit || caches.match('./index.html')))
   );
 });

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>RCJ 루체파파 주문현황판</title>
-<meta name="description" content="RCJ 루체파파 스마트스토어·쿠팡 주문현황판">
+<meta name="description" content="RCJ 루체파파 스마트스토어 주문·정산 현황판">
 <meta name="theme-color" content="#ffffff">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -61,56 +61,63 @@
       <img class="topbar__logo" src="assets/logo.jpg" alt="" width="40" height="40">
       <div class="topbar__text">
         <p class="topbar__name" id="brandName">RCJ 루체파파</p>
-        <p class="topbar__sub" id="brandSub">주문현황판</p>
+        <p class="topbar__sub" id="brandSub">네이버 스마트스토어 현황판</p>
       </div>
     </div>
-    <button class="iconbtn" type="button" id="lockBtn" aria-label="잠그기">
-      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="4.5" y="10.5" width="15" height="9.5" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
-    </button>
+    <div class="topbar__btns">
+      <button class="iconbtn" type="button" id="settingsBtn" aria-label="서버 설정">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.64 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="iconbtn" type="button" id="lockBtn" aria-label="잠그기">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="4.5" y="10.5" width="15" height="9.5" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      </button>
+    </div>
   </header>
 
-  <div class="metaBar">
-    <p class="metaBar__asof">기준 <b id="asOf">—</b> · <span id="dataBasis">—</span></p>
-    <p class="syncBadge" id="syncBadge">—</p>
+  <!-- 실시간 새로고침 바 -->
+  <div class="livebar" id="liveBar">
+    <div class="livebar__state">
+      <span class="livebar__dot" id="liveDot"></span>
+      <span class="livebar__text" id="liveText">실시간 연결 준비 중…</span>
+    </div>
+    <button class="refresh" type="button" id="refreshBtn">
+      <svg class="refresh__icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v4.5h-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>실시간 새로고침</span>
+    </button>
   </div>
+  <p class="stamp" id="liveStamp">마지막 업데이트 —</p>
 
   <!-- 오늘 -->
   <section class="tabpanel" id="tab-today">
     <article class="hero">
       <div class="hero__top">
-        <p class="hero__label">미출고 · 확인 필요</p>
+        <p class="hero__label">미출고 · 발송 대기</p>
         <span class="pill pill--red" id="heroCount">—</span>
       </div>
       <p class="hero__amount" id="heroAmount">—</p>
       <p class="hero__sub" id="heroSub">—</p>
     </article>
 
-    <article class="card promo" id="promoCard" hidden>
-      <div class="promo__head">
+    <div class="stats" id="todayStats"></div>
+
+    <article class="alert" id="oosAlert" hidden>
+      <div class="alert__head">
+        <span class="alert__icon">!</span>
         <div>
-          <p class="promo__kicker" id="promoKicker">쿠팡 · 진행 중</p>
-          <h2 class="promo__title" id="promoTitle">—</h2>
-        </div>
-        <div class="promo__timer">
-          <span class="promo__timerLabel">종료까지</span>
-          <span class="promo__timerValue" id="promoTimer">—</span>
+          <p class="alert__title" id="oosTitle">품절 상품이 있어요</p>
+          <p class="alert__sub" id="oosSub">—</p>
         </div>
       </div>
-      <div class="promo__prices">
-        <div class="promo__price promo__price--hot">
-          <span class="promo__priceTag" id="promoWowTag">와우</span>
-          <strong id="promoWowPrice">—</strong>
-          <span class="promo__priceNote" id="promoWowNote">—</span>
-        </div>
-        <div class="promo__price">
-          <span class="promo__priceTag" id="promoNormalTag">일반</span>
-          <strong id="promoNormalPrice">—</strong>
-          <span class="promo__priceNote" id="promoNormalNote">—</span>
-        </div>
-      </div>
-      <div class="promo__options" id="promoOptions"></div>
-      <p class="promo__note" id="promoNote"></p>
+      <button class="alert__btn" type="button" data-goto="stock">재고 보기</button>
     </article>
+
+    <section class="block">
+      <div class="block__head">
+        <h2 class="block__title">최근 주문</h2>
+        <span class="block__hint" id="recentNote">—</span>
+      </div>
+      <ul class="orders" id="recentList"></ul>
+    </section>
 
     <section class="block">
       <div class="block__head">
@@ -127,90 +134,55 @@
       <div class="deadlines" id="deadlineList"></div>
     </section>
 
-    <section class="block">
-      <div class="block__head">
-        <h2 class="block__title">실적 스냅샷</h2>
-        <span class="block__hint" id="perfNote">—</span>
-      </div>
-      <div class="perf" id="perfList"></div>
-    </section>
-
-    <p class="footnote" id="appFoot">매출 · 재고는 마지막 실측값이에요. 갱신은 루체파파에게 “현황판 업데이트해줘”라고 말하면 돼요.</p>
+    <p class="footnote" id="appFoot">네이버 스마트스토어 데이터는 내 서버를 거쳐 실시간으로 받아옵니다.</p>
   </section>
 
   <!-- 정산 -->
   <section class="tabpanel" id="tab-calc" hidden>
-    <article class="card calc">
-      <div class="calc__head">
-        <h2 class="calc__title">오늘 정산 · 택배비</h2>
-        <p class="calc__date" id="calcDate">—</p>
+    <article class="card month">
+      <div class="month__head">
+        <label class="month__pick">
+          <span class="month__pickLabel">정산 월</span>
+          <select id="monthSelect" class="month__select" aria-label="정산 월 선택"></select>
+        </label>
+        <span class="month__conn" id="monthConn">—</span>
       </div>
 
-      <div class="calc__group">
-        <div class="calc__groupHead">
-          <span class="dot dot--naver"></span><span id="calcNaverName">네이버</span>
-          <span class="calc__fee" id="calcNaverFee">수수료 —</span>
-        </div>
-        <div class="calc__fields">
-          <label class="field">
-            <span class="field__label">주문 건수</span>
-            <input class="field__input" id="naverCount" inputmode="numeric" type="number" min="0" step="1" placeholder="0" autocomplete="off">
-          </label>
-          <label class="field">
-            <span class="field__label">매출 금액</span>
-            <span class="field__won"><input class="field__input" id="naverAmount" inputmode="numeric" type="text" placeholder="0" autocomplete="off"><span>원</span></span>
-          </label>
-        </div>
+      <div class="money" id="monthMoney">
+        <p class="money__label">이번 달 실제 순수익</p>
+        <p class="money__value" id="monthNet">—</p>
+        <p class="money__sub" id="monthNetSub">네이버 매출에서 수수료·택배비·광고비를 뺀 금액</p>
       </div>
 
-      <div class="calc__group">
-        <div class="calc__groupHead">
-          <span class="dot dot--coupang"></span><span id="calcCoupangName">쿠팡</span>
-          <span class="calc__fee" id="calcCoupangFee">수수료 —</span>
+      <ul class="ledger" id="ledger"></ul>
+
+      <div class="manual">
+        <p class="manual__title">직접 입력 <span>폰에서 저장하면 서버에 남아요</span></p>
+        <div class="manual__row">
+          <label class="field">
+            <span class="field__label">광고비</span>
+            <span class="field__won"><input class="field__input" id="adCost" inputmode="numeric" type="text" placeholder="0" autocomplete="off"><span>원</span></span>
+          </label>
+          <label class="field">
+            <span class="field__label">기타 지출</span>
+            <span class="field__won"><input class="field__input" id="otherCost" inputmode="numeric" type="text" placeholder="0" autocomplete="off"><span>원</span></span>
+          </label>
         </div>
-        <div class="calc__fields">
-          <label class="field">
-            <span class="field__label">주문 건수</span>
-            <input class="field__input" id="coupangCount" inputmode="numeric" type="number" min="0" step="1" placeholder="0" autocomplete="off">
-          </label>
-          <label class="field">
-            <span class="field__label">매출 금액</span>
-            <span class="field__won"><input class="field__input" id="coupangAmount" inputmode="numeric" type="text" placeholder="0" autocomplete="off"><span>원</span></span>
-          </label>
+        <div class="manual__actions">
+          <button class="btn btn--primary" type="button" id="manualSave">저장</button>
+          <span class="manual__status" id="manualStatus">—</span>
         </div>
       </div>
 
-      <div class="calc__group">
-        <div class="calc__groupHead">
-          <span class="dot dot--box"></span><span>출고 박스</span>
-          <span class="calc__fee" id="calcBoxFee">박스당 —</span>
-        </div>
-        <div class="calc__fields calc__fields--single">
-          <label class="field">
-            <span class="field__label">오늘 나간 박스 수</span>
-            <input class="field__input" id="boxCount" inputmode="numeric" type="number" min="0" step="1" placeholder="0" autocomplete="off">
-          </label>
-        </div>
-        <p class="calc__inlineNote" id="boxFeeNote">—</p>
-      </div>
-
-      <div class="calc__result">
-        <div class="calc__row"><span>총 매출</span><b id="sumRevenue">0원</b></div>
-        <div class="calc__row calc__row--muted"><span>판매 수수료</span><b id="sumFee">-0원</b></div>
-        <div class="calc__row calc__row--muted"><span>나갈 택배비</span><b id="sumBox">-0원</b></div>
-        <p class="calc__costNote" id="costNote">—</p>
-      </div>
-
-      <div class="calc__actions">
-        <button class="btn btn--ghost" type="button" id="calcReset">오늘 기록 지우기</button>
-        <span class="calc__saved" id="calcSaved">자동 저장됨</span>
-      </div>
+      <p class="month__note" id="monthNote">—</p>
     </article>
 
-    <div class="calcMini" id="calcMini" hidden>
-      <span>예상 순매출</span>
-      <b id="calcMiniNet">0원</b>
-    </div>
+    <section class="block" id="topProductBlock" hidden>
+      <div class="block__head">
+        <h2 class="block__title">이번 달 잘 나간 상품</h2>
+      </div>
+      <ul class="rank" id="topProducts"></ul>
+    </section>
   </section>
 
   <!-- 재고 -->
@@ -244,6 +216,37 @@
     </button>
   </nav>
 </main>
+
+<!-- ───────────── 서버 설정 ───────────── -->
+<div class="sheet" id="settingsSheet" hidden>
+  <div class="sheet__backdrop" data-close="1"></div>
+  <div class="sheet__panel" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+    <div class="sheet__grab"></div>
+    <h2 class="sheet__title" id="sheetTitle">서버 설정</h2>
+    <p class="sheet__desc">오라클 서버에 설치한 중계 서버 주소를 넣으면 네이버 주문·재고가 실시간으로 들어옵니다.</p>
+
+    <label class="field">
+      <span class="field__label">API 서버 주소</span>
+      <input class="field__input field__input--text" id="apiBase" type="url" inputmode="url" autocomplete="off" placeholder="https://129-203-181-176.sslip.io">
+    </label>
+    <label class="field">
+      <span class="field__label">서버 PIN (비우면 잠금 PIN 사용)</span>
+      <input class="field__input field__input--text" id="apiPin" type="text" inputmode="numeric" autocomplete="off" placeholder="0514">
+    </label>
+
+    <p class="sheet__hint">오라클 서버 기본 주소
+      <button class="sheet__fill" type="button" id="useDefault">https://129-203-181-176.sslip.io 넣기</button>
+    </p>
+
+    <p class="sheet__result" id="apiTestResult">—</p>
+
+    <div class="sheet__actions">
+      <button class="btn btn--ghost" type="button" id="apiTest">연결 테스트</button>
+      <button class="btn btn--primary" type="button" id="apiSave">저장</button>
+    </div>
+    <button class="sheet__close" type="button" data-close="1">닫기</button>
+  </div>
+</div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
