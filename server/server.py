@@ -379,7 +379,10 @@ class NaverClient:
             "orderType": "NO",
         }
         payload = await self.request("POST", "/v1/products/search", json_body=body)
-        data = payload.get("data") or {}
+        # 네이버 응답이 {"data": {...}} 래퍼 없이 최상위 {"contents": [...]}로 오는 경우도 있습니다.
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            data = payload if isinstance(payload, dict) else {}
         contents = data.get("contents") or data.get("content") or []
         if isinstance(contents, dict):
             contents = contents.get("contents") or []
