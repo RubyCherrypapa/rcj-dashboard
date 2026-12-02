@@ -130,6 +130,12 @@
   // ── API ──────────────────────────────────────
   async function api(path, opts) {
     const o = opts || {};
+    const method = o.method || 'GET';
+    if (state.offline && method !== 'GET') {
+      const err = new Error('서버 설치 전입니다. 오라클 서버에서 install.sh 를 먼저 실행해 주세요.');
+      err.offline = true;
+      throw err;
+    }
     const headers = {};
     if (o.body !== undefined) headers['Content-Type'] = 'application/json';
     if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
@@ -138,7 +144,7 @@
     let res;
     try {
       res = await fetch(API_BASE + path, {
-        method: o.method || 'GET',
+        method: method,
         headers,
         body: o.body !== undefined ? JSON.stringify(o.body) : undefined,
         cache: 'no-store',
@@ -167,6 +173,7 @@
       state.offline = false;
     } catch (e) {
       state.offline = true;
+      state.offlineReason = e.status ? ('HTTP ' + e.status) : '연결 실패';
       state.meta = {
         categories: [
           { id: 'camping', label: '캠핑/아웃도어', emoji: '⛺', count: 2 },
@@ -225,17 +232,20 @@
       const data = await api('/api/stalls?' + qs.toString(), {});
       state.stalls = data.items || [];
       state.total = data.total || 0;
+      const wasOffline = state.offline;
       state.offline = false;
       hideNotice();
       renderStalls();
+      if (wasOffline) loadMeta().then(renderCats);
     } catch (e) {
-      if (e.network) {
+      const serverDown = e.network || [404, 502, 503, 504].includes(e.status);
+      if (state.offline || serverDown) {
         state.offline = true;
         state.stalls = offlinePreview();
         state.total = state.stalls.length;
         showNotice(
-          '서버 연결을 기다리는 중입니다. 지금 보이는 좌판은 <b>미리보기 예시</b>이고, ' +
-          '회원가입·좌판 등록은 서버가 켜진 뒤에 사용할 수 있습니다.',
+          '<b>서버 연결 전 미리보기</b> — 지금 보이는 좌판은 예시입니다. ' +
+          '회원가입·좌판 등록은 서버 설치(<code>install.sh</code>)가 끝나면 바로 사용할 수 있습니다.',
           'warn'
         );
         renderStalls();
