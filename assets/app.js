@@ -1265,6 +1265,10 @@
     $('#pfStatus').addEventListener('change', () => {
       if ($('#pfStatus').value === 'OUTOFSTOCK') $('#pfStock').value = '0';
     });
+    $('#pfStock').addEventListener('input', () => {
+      const v = digits($('#pfStock').value);
+      if (v !== '' && Number(v) > 0 && $('#pfStatus').value === 'OUTOFSTOCK') $('#pfStatus').value = 'SALE';
+    });
     $('#manualSave').addEventListener('click', saveManual);
     bindManualInputs();
 
