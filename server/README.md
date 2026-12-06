@@ -171,10 +171,14 @@ curl -s -X PATCH -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" 
                  "optionalImages":[{"url":"https://shop-phinf.pstatic.net/…"}]}}' \
   "$BASE/api/products/$NO"
 
-# 3) 상세페이지(HTML) 교체 — dryRun 으로 먼저 확인
+# 3) 상세페이지(HTML) 교체 — 긴 HTML 은 파일로 만들어 보냅니다
+python3 - <<'EOF'
+import json
+html = open("detail.html", encoding="utf-8").read()
+json.dump({"detailContent": html}, open("body.json", "w", encoding="utf-8"), ensure_ascii=False)
+EOF
 curl -s -X PATCH -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" \
-  -d "{\"detailContent\": $(python3 -c 'import json,sys;print(json.dumps(open("detail.html",encoding="utf-8").read()))')" \
-  "$BASE/api/products/$NO"
+  -d @body.json "$BASE/api/products/$NO"
 ```
 
 - 업로드는 한 번에 **10장·합계 10MB 미만**, **JPEG·PNG·GIF·BMP** 만 됩니다. 형식은 파일 이름이 아니라
