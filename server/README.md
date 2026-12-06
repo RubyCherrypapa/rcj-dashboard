@@ -78,7 +78,7 @@ sudo bash install.sh
 | `requirements.txt` | 파이썬 패키지 |
 | `.env.example` | 설정 예시 (실제 `.env` 는 설치 시 생성) |
 | `costs.example.json` | 원가 매핑 예시 |
-| `tests/` | 가짜 네이버 API + `pytest` 자동 테스트 (시크릿 불필요, 46개) |
+| `tests/` | 가짜 네이버 API + `pytest` 자동 테스트 (시크릿 불필요, 89개) |
 
 설치 후 서버 안 위치:
 
@@ -101,8 +101,9 @@ sudo bash install.sh
 | GET | `/api/summary?month=YYYY-MM` | 월 주문·매출·오늘 현황·재고 (헤더 `X-Dashboard-Pin` 필요) |
 | GET | `/api/manual?month=YYYY-MM` | 광고비·기타 조회 |
 | POST | `/api/manual` | `{"month":"2026-12","adCost":10000,"otherCost":0,"memo":""}` |
-| GET | `/api/products/{originProductNo}` | 원상품 상세 조회 — 판매가·즉시할인·재고·카테고리·판매/전시상태 |
-| PATCH | `/api/products/{originProductNo}` | 원상품 부분 수정 (`PUT` 도 같은 동작) |
+| GET | `/api/products/{originProductNo}` | 원상품 상세 조회 — 판매가·즉시할인·재고·카테고리·판매/전시상태·**상세페이지·이미지** |
+| PATCH | `/api/products/{originProductNo}` | 원상품 부분 수정 (`PUT` 도 같은 동작) — **상세페이지·이미지** 포함 |
+| POST | `/api/images/upload` | 상품 이미지 다건 등록 — 파일을 네이버에 올리고 이미지 URL 을 돌려줍니다 |
 
 ### 상품 수정 사용법
 
@@ -137,12 +138,50 @@ curl -s -X PATCH -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" 
 | `displayStatusType` | `ON`·`SUSPENSION`·`WAIT` (스마트스토어 채널 전시상태) |
 | `immediateDiscount` | `{"value":2000,"unitType":"WON"}` 또는 원 단위 숫자, `null` 이면 할인 해제 |
 | `clearImmediateDiscount` | `true` 면 즉시할인 해제 |
+| `detailContent` | 상세페이지 HTML 문자열 — **보낸 경우에만** 바뀝니다 (`null` 은 400) |
+| `images` | `{"representativeImage": …, "optionalImages": […]}` — **보낸 항목만** 바뀝니다 |
 | `dryRun` | `true` 면 저장 없이 바뀔 값만 돌려줍니다 |
 
-- 상세페이지(`detailContent`)·상품정보제공고시·카테고리·재고는 **보내지 않으면 기존 값이 유지**되므로,
+- 상세페이지(`detailContent`)·상품정보제공고시·카테고리·재고·이미지는 **보내지 않으면 기존 값이 유지**되므로,
   서버는 바꿀 때만 요청에 넣습니다. (스마트에디터 ONE 로 만든 상세페이지도 그대로 유지됩니다.)
 - 옵션 상품은 `stockQuantity` 가 상품 전체 재고만 바꿉니다. 옵션별 재고는 스마트스토어센터에서 관리하세요.
 - 판매대기·판매종료·삭제 상태 상품은 이 API로 수정할 수 없습니다(스마트스토어센터에서 변경).
+
+### 상세페이지 · 이미지 바꾸기
+
+`detailContent` 는 HTML 문자열입니다. 스마트에디터 ONE 으로 만든 상세는 **보내지 않으면 그대로 남고**,
+보내면 HTML 상세로 바뀝니다(되돌릴 수 없으니 먼저 `dryRun` 으로 확인하세요).
+
+이미지 URL 은 **반드시 `POST /api/images/upload` 가 돌려준 URL** 이어야 합니다(외부 URL 은 네이버가 거절).
+`url` 문자열과 `{"url": "…"}` 둘 다 받습니다. 대표 1장 + 추가 9장까지.
+
+```bash
+# 1) 이미지 올리기 (파일 필드 이름: file 또는 imageFiles, 여러 개 가능)
+curl -s -H "X-Dashboard-Pin: $PIN" \
+  -F "imageFiles=@main.jpg" -F "imageFiles=@detail1.jpg" \
+  "$BASE/api/images/upload"
+# → {"ok":true,"count":2,"urls":["https://shop-phinf.pstatic.net/…"],"images":[{"url":"…"}]}
+
+# 1-1) 올리기 전에 검사만 (네이버에 올리지 않음)
+curl -s -H "X-Dashboard-Pin: $PIN" -F "imageFiles=@main.jpg" "$BASE/api/images/upload?dryRun=1"
+
+# 2) 올린 URL 로 대표 이미지·추가 이미지 교체 (보낸 항목만 바뀝니다)
+curl -s -X PATCH -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" \
+  -d '{"images":{"representativeImage":"https://shop-phinf.pstatic.net/…",
+                 "optionalImages":[{"url":"https://shop-phinf.pstatic.net/…"}]}}' \
+  "$BASE/api/products/$NO"
+
+# 3) 상세페이지(HTML) 교체 — dryRun 으로 먼저 확인
+curl -s -X PATCH -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" \
+  -d "{\"detailContent\": $(python3 -c 'import json,sys;print(json.dumps(open("detail.html",encoding="utf-8").read()))')" \
+  "$BASE/api/products/$NO"
+```
+
+- 업로드는 한 번에 **10장·합계 10MB 미만**, **JPEG·PNG·GIF·BMP** 만 됩니다. 형식은 파일 이름이 아니라
+  실제 바이트로 판단합니다(확장자만 `.jpg` 인 PNG 도 올라갑니다).
+- 네이버는 스토어 계정당 이미지 업로드를 **한 번에 1건만** 받으므로 서버가 업로드를 직렬화합니다.
+- 조회 응답의 `product` 에는 `detailContent`(없으면 빈 문자열), `detailContentLength`, `images` 가 들어 있습니다.
+- 수정 응답에서 `detailContent` 는 HTML 전체 대신 `{length, sha1, preview}` 요약으로 돌려줍니다.
 
 ## 7. 보안 팁
 
@@ -173,9 +212,9 @@ sudo systemctl restart rcj-api
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt pytest
-.venv/bin/python -m pytest tests -q     # 가짜 네이버 API 로 46개 항목 검증
+.venv/bin/python -m pytest tests -q     # 가짜 네이버 API 로 89개 항목 검증
 ```
 
 테스트는 실제 네이버 키 없이 돌아갑니다. PIN 인증 실패, 단건 조회, 부분 수정(상품명·판매가·
-즉시할인·재고·카테고리·판매/전시상태), 기존 값 보존(배송·옵션·이미지·상세페이지), 네이버 오류 전달,
-캐시 무효화까지 확인합니다.
+즉시할인·재고·카테고리·판매/전시상태·상세페이지·이미지), 기존 값 보존(배송·옵션·이미지·상세페이지),
+이미지 업로드(단건·다건·형식 검사·dryRun·네이버 오류 전달), 네이버 오류 전달, 캐시 무효화까지 확인합니다.

@@ -20,6 +20,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import email
+import email.policy
+import hashlib
 import hmac
 import json
 import logging
@@ -27,6 +30,7 @@ import os
 import re
 import time
 from datetime import date, datetime, timedelta, timezone
+from email.message import Message as EmailMessage
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -38,7 +42,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 # ─────────────────────────── 설정 ───────────────────────────
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 SERVICE = "RCJ 루체파파 네이버 API 중계"
 KST = timezone(timedelta(hours=9))
 BASE_DIR = Path(__file__).resolve().parent
@@ -246,6 +250,7 @@ class NaverClient:
         self._token: Optional[str] = None
         self._token_exp = 0.0
         self._token_lock = asyncio.Lock()
+        self._upload_lock = asyncio.Lock()
         self._rl = _RateLimiter(REQUEST_SPACING)
         self._http: Optional[httpx.AsyncClient] = None
 
@@ -314,19 +319,25 @@ class NaverClient:
             return token
 
     async def request(self, method: str, path: str, *, params: Optional[dict] = None,
-                      json_body: Optional[dict] = None, retry_auth: bool = True) -> dict:
+                      json_body: Optional[dict] = None,
+                      files: Optional[List[Tuple[str, Tuple[str, bytes, str]]]] = None,
+                      retry_auth: bool = True) -> dict:
         token = await self.token()
         await self._rl.wait()
         http = await self.http()
         headers = {"Authorization": "Bearer " + token}
         try:
-            res = await http.request(method, path, params=params, json=json_body, headers=headers)
+            # files 를 주면 httpx 가 multipart/form-data + boundary 를 직접 만듭니다
+            # (Content-Type 을 손으로 넣으면 boundary 가 빠져 네이버가 400 으로 거절합니다).
+            res = await http.request(method, path, params=params, json=json_body,
+                                    files=files, headers=headers)
         except httpx.HTTPError as exc:
             raise NaverError("네이버 API 호출 실패: {}".format(exc.__class__.__name__), code="NETWORK")
 
         if res.status_code == 401 and retry_auth:
             await self.token(force=True)
-            return await self.request(method, path, params=params, json_body=json_body, retry_auth=False)
+            return await self.request(method, path, params=params, json_body=json_body,
+                                      files=files, retry_auth=False)
         if res.status_code >= 400:
             code = "HTTP_{}".format(res.status_code)
             message = _short_body(res)
@@ -429,6 +440,23 @@ class NaverClient:
         return await self.request(
             "PUT", "/v2/products/origin-products/{}".format(int(origin_product_no)),
             json_body=body)
+
+    # ── 상품 이미지 다건 등록 ──
+    async def upload_images(self, files: List[Tuple[str, bytes, str]]) -> dict:
+        """상품 이미지 다건 등록: POST /v1/product-images/upload (multipart/form-data).
+
+        files 는 [(파일명, 바이트, MIME)] 입니다. 네이버는 스토어 계정당 이미지 업로드
+        요청을 한 번에 1건만 받으므로('이전 요청이 진행중입니다' 오류) 직렬화합니다.
+        """
+        if not files:
+            raise NaverError("업로드할 이미지 파일이 없습니다", code="BAD_REQUEST", status=400)
+        if len(files) > MAX_UPLOAD_FILES:
+            raise NaverError(
+                "한 번에 최대 {}장까지 올릴 수 있습니다 (요청 {}장)".format(MAX_UPLOAD_FILES, len(files)),
+                code="BAD_REQUEST", status=400)
+        payload = [("imageFiles", (str(name), data, mime)) for name, data, mime in files]
+        async with self._upload_lock:
+            return await self.request("POST", "/v1/product-images/upload", files=payload)
 
 
 def _short_body(res: httpx.Response, limit: int = 300) -> str:
@@ -533,7 +561,14 @@ PRODUCT_DISPLAY_EDITABLE = {"ON", "SUSPENSION", "WAIT"}
 PRODUCT_DISPLAY_LABEL = {"ON": "전시중", "SUSPENSION": "전시중지", "WAIT": "전시대기"}
 PRODUCT_PATCH_FIELDS = ("name", "salePrice", "stockQuantity", "leafCategoryId",
                         "statusType", "displayStatusType", "immediateDiscount",
-                        "immediateDiscountPolicy", "clearImmediateDiscount")
+                        "immediateDiscountPolicy", "clearImmediateDiscount",
+                        "detailContent", "images")
+
+# ── 이미지·상세페이지 제한 (네이버 커머스API 규격) ──
+MAX_OPTIONAL_IMAGES = 9                     # 추가 이미지 최대 9장 (대표 1장과 합쳐 10장)
+MAX_UPLOAD_FILES = 10                       # 이미지 다건 등록 API 1건당 최대 10개
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024 - 1     # 요청 1건 전체 10MB 미만
+IMAGE_HOST = "shop-phinf.pstatic.net"       # 업로드 API 가 돌려주는 이미지 호스트
 
 _PRODUCT_CACHE: Dict[str, Tuple[float, dict]] = {}
 PRODUCT_CACHE_TTL = int(os.environ.get("PRODUCT_CACHE_TTL", "60"))   # 초 (단건 조회 캐시)
@@ -576,6 +611,157 @@ def _same(a: Any, b: Any) -> bool:
             json.dumps(b, sort_keys=True, ensure_ascii=False, default=str)
     except Exception:
         return a == b
+
+
+# ──────────────── 상세페이지(detailContent)·이미지(images) ────────────────
+def text_signature(text: str) -> dict:
+    """상세페이지 HTML 은 길어서 응답에 그대로 싣지 않고 비교용 요약만 만듭니다."""
+    raw = text.encode("utf-8")
+    return {"length": len(text), "sha1": hashlib.sha1(raw).hexdigest()[:12],
+            "preview": text[:60]}
+
+
+def _image_url(value: Any, label: str) -> str:
+    """'https://…' 문자열과 {"url": "https://…"} 를 모두 받아 URL 문자열로 바꿉니다."""
+    url = value
+    if isinstance(url, dict):
+        url = url.get("url")
+    if not isinstance(url, str) or not url.strip():
+        raise HTTPException(status_code=400,
+                            detail='{} 는 이미지 URL 문자열 또는 {{"url": "…"}} 형식이어야 합니다'.format(label))
+    url = url.strip()
+    if not re.match(r"^https?://", url, re.I):
+        raise HTTPException(status_code=400, detail="{} URL 은 http(s):// 로 시작해야 합니다".format(label))
+    if len(url) > 2000:
+        raise HTTPException(status_code=400, detail="{} URL 이 너무 깁니다".format(label))
+    return url
+
+
+def normalize_images_request(spec: Any) -> dict:
+    """PATCH images 요청 → {'representativeImage': url, 'optionalImages': [url, …]}.
+
+    보낸 항목만 돌려줍니다(보내지 않은 항목은 기존 이미지를 유지).
+    """
+    if isinstance(spec, str):                       # 대표 이미지 한 장만 보내는 축약형
+        return {"representativeImage": _image_url(spec, "대표 이미지")}
+    if not isinstance(spec, dict):
+        raise HTTPException(status_code=400,
+                            detail="images 는 {representativeImage, optionalImages} 형식이어야 합니다")
+    unknown = set(spec) - {"representativeImage", "optionalImages"}
+    if unknown:
+        raise HTTPException(status_code=400,
+                            detail="images 에 알 수 없는 항목이 있습니다: " + ", ".join(sorted(unknown)))
+    out: Dict[str, Any] = {}
+    if "representativeImage" in spec:
+        if spec["representativeImage"] is None:
+            raise HTTPException(status_code=400, detail="대표 이미지(representativeImage)는 비울 수 없습니다")
+        out["representativeImage"] = _image_url(spec["representativeImage"], "대표 이미지")
+    if "optionalImages" in spec:
+        raw = spec["optionalImages"]
+        if raw is None:
+            raw = []
+        if not isinstance(raw, (list, tuple)):
+            raise HTTPException(status_code=400, detail="optionalImages 는 이미지 URL 목록이어야 합니다")
+        if len(raw) > MAX_OPTIONAL_IMAGES:
+            raise HTTPException(
+                status_code=400,
+                detail="추가 이미지는 최대 {}장까지 넣을 수 있습니다 (요청 {}장)".format(
+                    MAX_OPTIONAL_IMAGES, len(raw)))
+        out["optionalImages"] = [_image_url(item, "추가 이미지 {}".format(i + 1))
+                                for i, item in enumerate(raw)]
+    if not out:
+        raise HTTPException(status_code=400,
+                            detail="images 에 representativeImage·optionalImages 중 하나는 있어야 합니다")
+    return out
+
+
+def images_view(images: Any) -> dict:
+    """원상품 images → {representativeImage: {url}, optionalImages: [{url}, …]}."""
+    images = images if isinstance(images, dict) else {}
+    rep = images.get("representativeImage")
+    rep_url = rep.get("url") if isinstance(rep, dict) else (rep if isinstance(rep, str) else "")
+    optional: List[dict] = []
+    raw_optional = images.get("optionalImages")
+    if isinstance(raw_optional, list):
+        for item in raw_optional:
+            url = item.get("url") if isinstance(item, dict) else (item if isinstance(item, str) else "")
+            if url:
+                optional.append({"url": str(url)})
+    return {"representativeImage": {"url": str(rep_url or "")}, "optionalImages": optional}
+
+
+def _sniff_image_mime(data: bytes) -> Optional[str]:
+    """파일 이름이 아니라 실제 바이트(포맷)로 MIME 을 정합니다 (네이버 검사 기준)."""
+    if not data:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:2] == b"BM" and len(data) > 14:
+        return "image/bmp"
+    return None
+
+
+def _clean_filename(value: Any) -> str:
+    """multipart 파일명이 utf-8 바이트로 그대로 들어온 경우를 되살립니다."""
+    name = str(value or "")
+    if not name:
+        return ""
+    try:
+        raw = name.encode("latin-1")
+    except UnicodeEncodeError:
+        return name
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return name
+
+
+def parse_multipart_files(body: bytes, content_type: str) -> List[Tuple[str, str, bytes]]:
+    """multipart/form-data → [(필드명, 파일명, 바이트)].
+
+    표준 라이브러리(email)만 씁니다. python-multipart 를 서버에 새로 설치하지 않아도 되도록
+    직접 파싱합니다(설치는 server.py 파일 교체만으로 끝나야 합니다).
+    """
+    if not content_type or not content_type.lower().startswith("multipart/form-data"):
+        raise HTTPException(status_code=400,
+                            detail="multipart/form-data 형식으로 올려 주세요 (파일 필드: file 또는 imageFiles)")
+    head = "Content-Type: {}\r\nMIME-Version: 1.0\r\n\r\n".format(content_type).encode("utf-8")
+    try:
+        # policy=default 를 쓰면 한글 파일명이 깨지지 않고, 파일 본문은 바이트 그대로 나옵니다.
+        message = email.message_from_bytes(head + body, policy=email.policy.default)
+    except Exception as exc:  # 본문이 잘린 경우 등
+        raise HTTPException(status_code=400, detail="업로드 본문을 해석하지 못했습니다: {}".format(exc))
+    if not message.is_multipart():
+        raise HTTPException(status_code=400, detail="업로드 본문이 multipart 형식이 아닙니다")
+    out: List[Tuple[str, str, bytes]] = []
+    for part in message.get_payload():
+        if not isinstance(part, EmailMessage):
+            continue
+        field = str(part.get_param("name", header="content-disposition") or "")
+        filename = _clean_filename(os.path.basename(str(part.get_filename() or "")))
+        data = part.get_payload(decode=True)
+        out.append((field, filename, data if isinstance(data, bytes) else b""))
+    return out
+
+
+def normalize_upload_response(payload: Any) -> List[dict]:
+    """네이버 업로드 응답 {"images": [{"url": …}]} → [{"url": …}] (모양 차이에 관대하게)."""
+    payload = payload if isinstance(payload, dict) else {}
+    raw = payload.get("images")
+    if raw is None and isinstance(payload.get("data"), dict):
+        raw = payload["data"].get("images")
+    if isinstance(raw, dict):
+        raw = [raw]
+    out: List[dict] = []
+    for item in raw or []:
+        url = item.get("url") if isinstance(item, dict) else item
+        if isinstance(url, str) and url.strip():
+            out.append({"url": url.strip()})
+    return out
 
 
 def _discount_view(policy: Any) -> Optional[dict]:
@@ -697,6 +883,8 @@ def summarize_product(snapshot: dict, origin_product_no: Optional[int] = None) -
     status = str(origin.get("statusType") or "")
     display = str(channel.get("channelProductDisplayStatusType") or "")
     no = origin_product_no if origin_product_no is not None else snapshot.get("originProductNo")
+    detail_content = origin.get("detailContent")
+    detail_content = detail_content if isinstance(detail_content, str) else ""
 
     return {
         "originProductNo": str(no if no is not None else ""),
@@ -718,6 +906,10 @@ def summarize_product(snapshot: dict, origin_product_no: Optional[int] = None) -
                               if isinstance(o, dict)),
         "saleStartDate": origin.get("saleStartDate"),
         "saleEndDate": origin.get("saleEndDate"),
+        # v2.2.0 — 상세페이지·이미지 (읽기)
+        "detailContent": detail_content,
+        "detailContentLength": len(detail_content),
+        "images": images_view(origin.get("images")),
         "editableStatusTypes": sorted(PRODUCT_STATUS_EDITABLE),
         "editableDisplayStatusTypes": sorted(PRODUCT_DISPLAY_EDITABLE),
     }
@@ -751,7 +943,7 @@ def build_origin_product_update(snapshot: dict, body: "ProductPatchBody") -> Tup
     changes: Dict[str, Any] = {}
 
     missing = [k for k in ("name", "images", "salePrice", "detailAttribute", "statusType")
-               if k not in origin]
+               if k not in origin and not (k == "images" and "images" in body.model_fields_set)]
     if missing:
         raise NaverError("원상품 정보에 수정에 필요한 항목이 없습니다: " + ", ".join(missing),
                          code="BAD_RESPONSE")
@@ -900,6 +1092,48 @@ def build_origin_product_update(snapshot: dict, body: "ProductPatchBody") -> Tup
     if isinstance(origin.get("customerBenefit"), dict) and not origin["customerBenefit"]:
         origin.pop("customerBenefit", None)
 
+    # ── 상세페이지 (보낸 경우에만 반영 / 생략하면 스마트에디터 ONE 포함 기존 상세 유지) ──
+    if "detailContent" in fields:
+        content = body.detailContent
+        if content is None:
+            raise HTTPException(
+                status_code=400,
+                detail="detailContent 는 문자열이어야 합니다 (기존 상세를 그대로 두려면 항목을 빼 주세요)")
+        content = str(content)
+        before_content = original.get("detailContent")
+        before_content = before_content if isinstance(before_content, str) else ""
+        changes["detailContent"] = {"before": text_signature(before_content),
+                                    "after": text_signature(content)}
+        origin["detailContent"] = content
+        if not content.strip():
+            warnings.append("상세페이지(detailContent)가 비어 있습니다. 네이버가 빈 상세를 거절할 수 있습니다.")
+        elif len(content) > 500_000:
+            warnings.append("상세페이지가 50만자를 넘습니다. 네이버가 처리하지 못할 수 있으니 저장 결과를 확인해 주세요.")
+
+    # ── 이미지 (대표·추가 중 보낸 것만 교체 / 생략하면 기존 이미지 유지) ──
+    if "images" in fields:
+        spec = normalize_images_request(body.images)
+        current_images = images_view(origin.get("images"))
+        images_raw = origin.get("images")
+        merged_images = copy.deepcopy(images_raw) if isinstance(images_raw, dict) else {}
+        merged_images.setdefault("representativeImage", dict(current_images["representativeImage"]))
+        if not isinstance(merged_images.get("optionalImages"), list):
+            merged_images["optionalImages"] = [dict(x) for x in current_images["optionalImages"]]
+        if "representativeImage" in spec:
+            merged_images["representativeImage"] = {"url": spec["representativeImage"]}
+        if "optionalImages" in spec:
+            merged_images["optionalImages"] = [{"url": url} for url in spec["optionalImages"]]
+        changes["images"] = {"before": current_images, "after": images_view(merged_images)}
+        origin["images"] = merged_images
+        all_urls = [merged_images["representativeImage"]["url"]] + \
+                   [x["url"] for x in merged_images["optionalImages"]]
+        if any(url and IMAGE_HOST not in url for url in all_urls):
+            warnings.append("이미지 URL 은 '상품 이미지 다건 등록 API'(POST /api/images/upload)가 "
+                            "돌려준 URL 만 사용할 수 있습니다.")
+        if not merged_images["representativeImage"]["url"]:
+            raise HTTPException(status_code=400,
+                                detail="대표 이미지(representativeImage)가 없습니다. images.representativeImage 를 함께 보내 주세요")
+
     # ── 옵션 상품 안내 ──
     if isinstance(detail, dict):
         option_info = detail.get("optionInfo") if isinstance(detail.get("optionInfo"), dict) else {}
@@ -931,6 +1165,8 @@ def _preview_request(body_out: dict) -> dict:
         "displayStatusType": channel.get("channelProductDisplayStatusType"),
         "immediateDiscount": _discount_view((origin.get("customerBenefit") or {}).get("immediateDiscountPolicy")),
         "detailContentIncluded": "detailContent" in origin,
+        "detailContentLength": len(origin.get("detailContent") or ""),
+        "images": images_view(origin.get("images")),
     }
 
 
@@ -1300,6 +1536,9 @@ class ProductPatchBody(BaseModel):
     immediateDiscount: Optional[Any] = None
     immediateDiscountPolicy: Optional[Any] = None
     clearImmediateDiscount: bool = False
+    # v2.2.0 — 상세페이지·이미지 (보낸 경우에만 반영)
+    detailContent: Optional[str] = None
+    images: Optional[Any] = None
     dryRun: bool = False
 
     model_config = {"extra": "forbid"}
@@ -1483,7 +1722,9 @@ async def patch_product(origin_product_no: str, body: ProductPatchBody, request:
     지원: name(상품명), salePrice(판매가), stockQuantity(재고), leafCategoryId(카테고리),
           statusType(판매상태 SALE·SUSPENSION·OUTOFSTOCK),
           displayStatusType(전시상태 ON·SUSPENSION·WAIT),
-          immediateDiscount(즉시할인 {value, unitType} 또는 원 단위 숫자, null 이면 해제)
+          immediateDiscount(즉시할인 {value, unitType} 또는 원 단위 숫자, null 이면 해제),
+          detailContent(상세페이지 HTML — 보낸 경우에만 바뀝니다),
+          images({representativeImage, optionalImages} — 보낸 항목만 바뀍니다)
     """
     require_pin(x_dashboard_pin, request)
     no = parse_origin_product_no(origin_product_no)
@@ -1492,7 +1733,7 @@ async def patch_product(origin_product_no: str, body: ProductPatchBody, request:
         raise HTTPException(
             status_code=400,
             detail="수정할 항목이 없습니다 (name·salePrice·stockQuantity·leafCategoryId·"
-                   "statusType·displayStatusType·immediateDiscount 중 하나 이상)")
+                   "statusType·displayStatusType·immediateDiscount·detailContent·images 중 하나 이상)")
 
     # 병합 기준은 항상 최신 값이어야 합니다(캐시 사용 안 함).
     try:
@@ -1546,4 +1787,94 @@ async def patch_product(origin_product_no: str, body: ProductPatchBody, request:
         "product": product,
         "warnings": warnings,
         "cacheCleared": True,
+    }
+
+
+# ─────────────────────────── 상품 이미지 업로드 (v2.2.0) ───────────────────────────
+@app.post("/api/images/upload")
+async def upload_product_images(request: Request,
+                                x_dashboard_pin: Optional[str] = Header(default=None),
+                                dry_run: bool = Query(default=False, alias="dryRun")) -> dict:
+    """상품 이미지 다건 등록 — 파일을 네이버에 올리고 상품 이미지로 쓸 URL 을 돌려줍니다.
+
+    - multipart/form-data, 파일 필드 이름은 `file` 또는 `imageFiles` (여러 개 가능)
+    - 한 번에 최대 10장, 합계 10MB 미만, JPEG·PNG·GIF·BMP (파일 이름이 아니라 실제 바이트로 판별)
+    - `?dryRun=1` 이나 폼의 dryRun=true 면 업로드하지 않고 검사 결과만 돌려줍니다
+    - 돌려받은 URL 을 PATCH /api/products/{no} 의 images 에 넣으면 상품 이미지가 바뀝니다
+    """
+    require_pin(x_dashboard_pin, request)
+    content_type = request.headers.get("content-type", "")
+    margin = 1024 * 1024
+    if _to_int(request.headers.get("content-length"), 0) > MAX_UPLOAD_BYTES + margin:
+        raise HTTPException(status_code=400, detail="요청이 너무 큽니다 (이미지 합계 10MB 미만)")
+    try:
+        raw_body = await request.body()
+    except Exception:
+        raise HTTPException(status_code=400, detail="업로드 본문을 읽지 못했습니다")
+    if len(raw_body) > MAX_UPLOAD_BYTES + margin:
+        raise HTTPException(status_code=400, detail="요청이 너무 큽니다 (이미지 합계 10MB 미만)")
+
+    parts = parse_multipart_files(raw_body, content_type)
+    dry = bool(dry_run)
+    selected: List[Tuple[str, bytes]] = []
+    for field, filename, data in parts:
+        if field == "dryRun":
+            if data.decode("utf-8", "ignore").strip().lower() in {"1", "true", "yes", "on"}:
+                dry = True
+            continue
+        if field in ("file", "imageFiles"):
+            selected.append((filename, data))
+
+    if not selected:
+        raise HTTPException(
+            status_code=400,
+            detail="업로드할 이미지 파일이 없습니다 (multipart 파일 필드 이름: file 또는 imageFiles)")
+    if len(selected) > MAX_UPLOAD_FILES:
+        raise HTTPException(
+            status_code=400,
+            detail="한 번에 최대 {}장까지 올릴 수 있습니다 (요청 {}장)".format(MAX_UPLOAD_FILES, len(selected)))
+
+    payload: List[Tuple[str, bytes, str]] = []
+    total = 0
+    for index, (filename, data) in enumerate(selected, start=1):
+        label = filename or "이미지 {}".format(index)
+        if not data:
+            raise HTTPException(status_code=400, detail="빈 파일입니다: {}".format(label))
+        mime = _sniff_image_mime(data)
+        if mime is None:
+            raise HTTPException(
+                status_code=400,
+                detail="{}: JPEG·PNG·GIF·BMP 이미지만 올릴 수 있습니다".format(label))
+        total += len(data)
+        payload.append((filename or "image{}".format(index), data, mime))
+    if total > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail="이미지 합계가 {:.1f}MB 입니다. 한 번에 10MB 미만까지 올릴 수 있습니다".format(
+                total / 1024 / 1024))
+
+    if dry:
+        return {
+            "ok": True,
+            "dryRun": True,
+            "version": VERSION,
+            "count": len(payload),
+            "files": [{"name": name, "mimeType": mime, "bytes": len(data)}
+                      for name, data, mime in payload],
+            "message": "검사만 했습니다 (네이버에 올리지 않음)",
+        }
+
+    result = await naver.upload_images(payload)
+    images = normalize_upload_response(result)
+    if not images:
+        raise NaverError("네이버 응답에 업로드된 이미지 URL 이 없습니다: {}".format(str(result)[:200]),
+                         code="BAD_RESPONSE")
+    log.info("이미지 업로드 완료 %s장", len(images))
+    return {
+        "ok": True,
+        "version": VERSION,
+        "count": len(images),
+        "urls": [image["url"] for image in images],
+        "images": images,
+        "uploadedAt": _now().isoformat(timespec="seconds"),
     }

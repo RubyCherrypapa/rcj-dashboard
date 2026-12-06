@@ -93,7 +93,7 @@ def make_snapshot(*, option: bool = False, status: str = "SALE", stock: int = 12
 
 
 class NaverStub:
-    """NaverClient 의 상품 조회·수정만 대신하는 목."""
+    """NaverClient 의 상품 조회·수정·이미지 업로드만 대신하는 목."""
 
     def __init__(self, snapshot: dict | None = None) -> None:
         self.snapshot = snapshot or make_snapshot()
@@ -101,6 +101,9 @@ class NaverStub:
         self.put_calls = 0
         self.put_bodies: list[dict] = []
         self.error: Exception | None = None
+        self.upload_calls = 0
+        self.upload_batches: list[list[tuple[str, bytes, str]]] = []
+        self.upload_error: Exception | None = None
 
     async def get(self, origin_product_no: int) -> dict:
         self.get_calls += 1
@@ -119,6 +122,21 @@ class NaverStub:
         self.snapshot = copy.deepcopy(result)
         return result
 
+    async def upload(self, files: list[tuple[str, bytes, str]]) -> dict:
+        self.upload_calls += 1
+        self.upload_batches.append([(name, data, mime) for name, data, mime in files])
+        if self.upload_error:
+            raise self.upload_error
+        return {"images": [
+            {"url": "https://shop-phinf.pstatic.net/20261206/{}/{}".format(ORIGIN_NO, name)}
+            for name, _data, _mime in files
+        ]}
+
+    @property
+    def last_uploads(self) -> list[tuple[str, bytes, str]]:
+        assert self.upload_batches, "이미지 업로드가 호출되지 않았습니다"
+        return self.upload_batches[-1]
+
     @property
     def last_body(self) -> dict:
         assert self.put_bodies, "PUT 이 호출되지 않았습니다"
@@ -134,6 +152,7 @@ def stub(monkeypatch) -> NaverStub:
     s = NaverStub()
     monkeypatch.setattr(server.naver, "origin_product", s.get)
     monkeypatch.setattr(server.naver, "update_origin_product", s.put)
+    monkeypatch.setattr(server.naver, "upload_images", s.upload)
     server._PRODUCT_CACHE.clear()
     return s
 
