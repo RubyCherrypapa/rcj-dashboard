@@ -1,7 +1,7 @@
 /* RCJ 루체파파 주문현황판 — 오프라인 껍데기 캐시 (v2)
    · 화면 파일은 네트워크 우선(업데이트가 바로 반영), 실패 시 캐시로 엽니다.
    · data.enc.json 은 암호문이라 캐시해도 안전합니다. */
-const CACHE = 'rcj-dashboard-v2';
+const CACHE = 'rcj-dashboard-v3';
 const SHELL = [
   './',
   './index.html',

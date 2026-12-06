@@ -78,7 +78,7 @@ sudo bash install.sh
 | `requirements.txt` | 파이썬 패키지 |
 | `.env.example` | 설정 예시 (실제 `.env` 는 설치 시 생성) |
 | `costs.example.json` | 원가 매핑 예시 |
-| `tests/` | 가짜 네이버 API + 자동 테스트 (시크릿 불필요) |
+| `tests/` | 가짜 네이버 API + `pytest` 자동 테스트 (시크릿 불필요, 46개) |
 
 설치 후 서버 안 위치:
 
@@ -101,6 +101,48 @@ sudo bash install.sh
 | GET | `/api/summary?month=YYYY-MM` | 월 주문·매출·오늘 현황·재고 (헤더 `X-Dashboard-Pin` 필요) |
 | GET | `/api/manual?month=YYYY-MM` | 광고비·기타 조회 |
 | POST | `/api/manual` | `{"month":"2026-12","adCost":10000,"otherCost":0,"memo":""}` |
+| GET | `/api/products/{originProductNo}` | 원상품 상세 조회 — 판매가·즉시할인·재고·카테고리·판매/전시상태 |
+| PATCH | `/api/products/{originProductNo}` | 원상품 부분 수정 (`PUT` 도 같은 동작) |
+
+### 상품 수정 사용법
+
+`X-Dashboard-Pin` 헤더가 필요합니다. 보낸 항목만 바꾸고 나머지(배송·옵션·이미지·상세페이지·고시정보)는
+조회 값 그대로 유지합니다. 내부 동작은 **원상품 조회 → 요청 필드만 병합 → 원상품 수정(PUT)** 입니다.
+
+```bash
+BASE=https://129-203-181-176.sslip.io
+PIN=0514
+NO=원상품번호
+
+# 1) 현재 값 보기 (원상품번호는 재고 목록의 originProductNo)
+curl -s -H "X-Dashboard-Pin: $PIN" "$BASE/api/products/$NO"
+
+# 2) 판매가·재고·즉시할인 바꾸기 (보낸 항목만 바뀝니다)
+curl -s -X PATCH -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" \
+  -d '{"salePrice":25900,"stockQuantity":30,"immediateDiscount":{"value":2000,"unitType":"WON"}}' \
+  "$BASE/api/products/$NO"
+
+# 3) 먼저 확인만 하기 (실제로 저장하지 않음)
+curl -s -X PATCH -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" \
+  -d '{"statusType":"OUTOFSTOCK","dryRun":true}' "$BASE/api/products/$NO"
+```
+
+| 보낼 수 있는 항목 | 값 |
+|---|---|
+| `name` | 상품명 (100자 이내) |
+| `salePrice` | 판매가(원) |
+| `stockQuantity` | 재고 수량 (0~99,999,999) |
+| `leafCategoryId` | 리프 카테고리 ID (숫자) |
+| `statusType` | `SALE`·`SUSPENSION`·`OUTOFSTOCK` — 품절은 재고 0으로 저장됩니다(네이버 규칙) |
+| `displayStatusType` | `ON`·`SUSPENSION`·`WAIT` (스마트스토어 채널 전시상태) |
+| `immediateDiscount` | `{"value":2000,"unitType":"WON"}` 또는 원 단위 숫자, `null` 이면 할인 해제 |
+| `clearImmediateDiscount` | `true` 면 즉시할인 해제 |
+| `dryRun` | `true` 면 저장 없이 바뀔 값만 돌려줍니다 |
+
+- 상세페이지(`detailContent`)·상품정보제공고시·카테고리·재고는 **보내지 않으면 기존 값이 유지**되므로,
+  서버는 바꿀 때만 요청에 넣습니다. (스마트에디터 ONE 로 만든 상세페이지도 그대로 유지됩니다.)
+- 옵션 상품은 `stockQuantity` 가 상품 전체 재고만 바꿉니다. 옵션별 재고는 스마트스토어센터에서 관리하세요.
+- 판매대기·판매종료·삭제 상태 상품은 이 API로 수정할 수 없습니다(스마트스토어센터에서 변경).
 
 ## 7. 보안 팁
 
@@ -130,6 +172,10 @@ sudo systemctl restart rcj-api
 ## 9. 테스트 (개발용)
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python tests/run_tests.py     # 가짜 네이버 API 로 33개 항목 검증
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt pytest
+.venv/bin/python -m pytest tests -q     # 가짜 네이버 API 로 46개 항목 검증
 ```
+
+테스트는 실제 네이버 키 없이 돌아갑니다. PIN 인증 실패, 단건 조회, 부분 수정(상품명·판매가·
+즉시할인·재고·카테고리·판매/전시상태), 기존 값 보존(배송·옵션·이미지·상세페이지), 네이버 오류 전달,
+캐시 무효화까지 확인합니다.

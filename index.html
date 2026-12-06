@@ -248,8 +248,60 @@
   </div>
 </div>
 
-<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<!-- ───────────── 상품 수정 ───────────── -->
+<div class="sheet" id="productSheet" hidden>
+  <div class="sheet__backdrop" data-close-product="1"></div>
+  <div class="sheet__panel" role="dialog" aria-modal="true" aria-labelledby="productSheetTitle">
+    <div class="sheet__grab"></div>
+    <h2 class="sheet__title" id="productSheetTitle">상품 수정</h2>
+    <p class="sheet__desc" id="productSheetDesc">—</p>
 
+    <label class="field">
+      <span class="field__label">상품명</span>
+      <input class="field__input field__input--text" id="pfName" type="text" maxlength="100" autocomplete="off">
+    </label>
+    <div class="sheet__row">
+      <label class="field">
+        <span class="field__label">판매가</span>
+        <span class="field__won"><input class="field__input" id="pfPrice" inputmode="numeric" type="text" autocomplete="off"><span>원</span></span>
+      </label>
+      <label class="field">
+        <span class="field__label">재고 수량</span>
+        <span class="field__won"><input class="field__input" id="pfStock" inputmode="numeric" type="text" autocomplete="off"><span>개</span></span>
+      </label>
+    </div>
+    <div class="sheet__row">
+      <label class="field">
+        <span class="field__label">즉시할인</span>
+        <span class="field__won"><input class="field__input" id="pfDiscount" inputmode="numeric" type="text" placeholder="0" autocomplete="off"><span>원</span></span>
+      </label>
+      <label class="field">
+        <span class="field__label">판매 상태</span>
+        <select class="field__input field__input--text" id="pfStatus">
+          <option value="SALE">판매중</option>
+          <option value="SUSPENSION">판매중지</option>
+          <option value="OUTOFSTOCK">품절</option>
+        </select>
+      </label>
+    </div>
+    <label class="field">
+      <span class="field__label">전시 상태</span>
+      <select class="field__input field__input--text" id="pfDisplay">
+        <option value="ON">전시중</option>
+        <option value="SUSPENSION">전시중지</option>
+        <option value="WAIT">전시대기</option>
+      </select>
+    </label>
+
+    <p class="sheet__result" id="pfResult">—</p>
+    <div class="sheet__actions">
+      <button class="btn btn--ghost" type="button" id="pfClose">닫기</button>
+      <button class="btn btn--primary" type="button" id="pfSave">저장</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script src="assets/app.js" defer></script>
 </body>
 </html>

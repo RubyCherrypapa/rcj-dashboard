@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hmac
 import json
 import logging
@@ -37,7 +38,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 # ─────────────────────────── 설정 ───────────────────────────
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 SERVICE = "RCJ 루체파파 네이버 API 중계"
 KST = timezone(timedelta(hours=9))
 BASE_DIR = Path(__file__).resolve().parent
@@ -333,9 +334,21 @@ class NaverClient:
                 body = res.json()
                 code = str(body.get("code") or code)
                 message = str(body.get("message") or message)
+                # 네이버가 알려준 필드별 오류를 그대로 보여 줍니다.
+                invalid = body.get("invalidInputs")
+                if isinstance(invalid, list) and invalid:
+                    parts = []
+                    for item in invalid[:5]:
+                        if isinstance(item, dict):
+                            parts.append("{}: {}".format(item.get("name") or "",
+                                                        item.get("message") or ""))
+                    if parts:
+                        message = "{} ({})".format(message, " / ".join(parts))
             except Exception:
                 pass
-            raise NaverError("네이버 API 오류 ({}): {}".format(code, message), code=code, status=502)
+            # 400·403·404 는 원인을 그대로 전달하고, 그 외는 중계 서버 오류로 봅니다.
+            status = res.status_code if res.status_code in (400, 403, 404) else 502
+            raise NaverError("네이버 API 오류 ({}): {}".format(code, message), code=code, status=status)
         try:
             return res.json()
         except Exception:
@@ -401,6 +414,21 @@ class NaverClient:
             seen.add(key)
             unique.append(item)
         return unique
+
+    # ── 상품 단건 조회·수정 (원상품) ──
+    async def origin_product(self, origin_product_no: int) -> dict:
+        """원상품 조회: GET /v2/products/origin-products/{originProductNo}"""
+        return await self.request(
+            "GET", "/v2/products/origin-products/{}".format(int(origin_product_no)))
+
+    async def update_origin_product(self, origin_product_no: int, body: dict) -> dict:
+        """원상품 수정: PUT /v2/products/origin-products/{originProductNo}
+
+        PUT 은 전체 교체이므로, 조회 결과를 병합한 전체 본문을 넘겨야 합니다.
+        """
+        return await self.request(
+            "PUT", "/v2/products/origin-products/{}".format(int(origin_product_no)),
+            json_body=body)
 
 
 def _short_body(res: httpx.Response, limit: int = 300) -> str:
@@ -494,6 +522,427 @@ def product_status_label(status: str) -> str:
         "REJECTION": "승인거절",
         "DELETE": "삭제",
     }.get(status, status or "상태미확인")
+
+
+# ─────────────────────────── 상품 단건 조회·수정 ───────────────────────────
+# 원상품 수정(PUT)은 '전체 교체'라서, 조회 결과에 요청된 값만 병합해 보내야
+# 나머지 정보(배송·옵션·이미지·혜택)가 지워지지 않습니다.
+# 참고: 네이버 커머스API FAQ #25 / #26, (v2) 원상품 수정 문서.
+PRODUCT_STATUS_EDITABLE = {"SALE", "SUSPENSION", "OUTOFSTOCK"}
+PRODUCT_DISPLAY_EDITABLE = {"ON", "SUSPENSION", "WAIT"}
+PRODUCT_DISPLAY_LABEL = {"ON": "전시중", "SUSPENSION": "전시중지", "WAIT": "전시대기"}
+PRODUCT_PATCH_FIELDS = ("name", "salePrice", "stockQuantity", "leafCategoryId",
+                        "statusType", "displayStatusType", "immediateDiscount",
+                        "immediateDiscountPolicy", "clearImmediateDiscount")
+
+_PRODUCT_CACHE: Dict[str, Tuple[float, dict]] = {}
+PRODUCT_CACHE_TTL = int(os.environ.get("PRODUCT_CACHE_TTL", "60"))   # 초 (단건 조회 캐시)
+
+
+def parse_origin_product_no(value: Any) -> int:
+    text = str(value if value is not None else "").strip()
+    if not re.fullmatch(r"\d{1,20}", text):
+        raise HTTPException(status_code=400, detail="원상품번호(originProductNo)는 숫자여야 합니다")
+    return int(text)
+
+
+def _cache_get_product(no: int) -> Optional[dict]:
+    hit = _PRODUCT_CACHE.get(str(no))
+    if not hit:
+        return None
+    saved_at, snapshot = hit
+    if time.time() - saved_at > PRODUCT_CACHE_TTL:
+        _PRODUCT_CACHE.pop(str(no), None)
+        return None
+    return snapshot
+
+
+def _cache_put_product(no: int, snapshot: dict) -> None:
+    if isinstance(snapshot, dict) and snapshot:
+        _PRODUCT_CACHE[str(no)] = (time.time(), snapshot)
+
+
+def invalidate_product_cache(no: Optional[int] = None) -> None:
+    """상품 수정 뒤 재고·요약이 옛 값으로 보이지 않도록 캐시를 비웁니다."""
+    if no is None:
+        _PRODUCT_CACHE.clear()
+    else:
+        _PRODUCT_CACHE.pop(str(no), None)
+
+
+def _same(a: Any, b: Any) -> bool:
+    try:
+        return json.dumps(a, sort_keys=True, ensure_ascii=False, default=str) == \
+            json.dumps(b, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        return a == b
+
+
+def _discount_view(policy: Any) -> Optional[dict]:
+    if not isinstance(policy, dict):
+        return None
+    method = policy.get("discountMethod")
+    if not isinstance(method, dict):
+        return None
+    value = _to_int(method.get("value"))
+    if value <= 0:
+        return None
+    return {
+        "value": value,
+        "unitType": str(method.get("unitType") or "WON"),
+        "startDate": method.get("startDate"),
+        "endDate": method.get("endDate"),
+    }
+
+
+def _normalize_discount_date(value: Any, kind: str) -> str:
+    """네이버는 할인 시작 분을 00/10/20…, 종료 분을 09/19/… 로만 받습니다."""
+    dt = _parse_dt(value)
+    if dt is None:
+        raise HTTPException(
+            status_code=400,
+            detail="할인 기간 형식이 올바르지 않습니다 (예: 2026-12-10T00:00:00+09:00)")
+    minute = dt.minute - (dt.minute % 10)
+    if kind == "end":
+        minute += 9
+    if minute > 59:          # 50분대 종료는 59분으로 맞춥니다
+        minute = 59
+    dt = dt.replace(minute=minute, second=0, microsecond=0)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.000+09:00")
+
+
+def build_discount_policy(spec: Any, existing: Any, sale_price: int) -> dict:
+    """요청한 즉시할인을 네이버 immediateDiscountPolicy 구조로 바꿉니다.
+
+    spec 은 숫자(원) 또는 {value, unitType, startDate, endDate} 입니다.
+    기간을 보내지 않으면 기존 할인 기간을 그대로 이어받습니다.
+    """
+    if isinstance(spec, bool):
+        raise HTTPException(status_code=400, detail="immediateDiscount 형식이 올바르지 않습니다")
+    if isinstance(spec, (int, float)):
+        spec = {"value": int(spec), "unitType": "WON"}
+    if not isinstance(spec, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="immediateDiscount 는 숫자(원) 또는 {value, unitType} 형식이어야 합니다")
+    unknown = set(spec) - {"value", "unitType", "startDate", "endDate"}
+    if unknown:
+        raise HTTPException(status_code=400,
+                            detail="immediateDiscount 에 알 수 없는 항목이 있습니다: " + ", ".join(sorted(unknown)))
+    if spec.get("value") is None:
+        raise HTTPException(status_code=400, detail="immediateDiscount.value(할인 값)가 필요합니다")
+    value = _to_int(spec.get("value"), -1)
+    if value < 1:
+        raise HTTPException(status_code=400,
+                            detail="즉시할인 값은 1 이상이어야 합니다 (할인을 끄려면 immediateDiscount:null)")
+
+    unit = str(spec.get("unitType") or "WON").strip().upper()
+    if unit in {"원", "KRW", "W", "₩"}:
+        unit = "WON"
+    if unit in {"%", "RATE"}:
+        unit = "PERCENT"
+    if unit not in {"WON", "PERCENT"}:
+        raise HTTPException(status_code=400, detail="unitType 은 WON(원) 또는 PERCENT(%)만 됩니다")
+
+    if unit == "WON":
+        if value < 10:
+            raise HTTPException(status_code=400, detail="즉시할인 금액(정액)은 10원 이상이어야 합니다")
+        if value > 10_000_000:
+            raise HTTPException(status_code=400, detail="즉시할인 금액은 10,000,000원 이하여야 합니다")
+        if sale_price and value >= sale_price:
+            raise HTTPException(status_code=400,
+                                detail="즉시할인 금액은 판매가({:,}원)보다 작아야 합니다".format(sale_price))
+    else:
+        if value > 100:
+            raise HTTPException(status_code=400, detail="즉시할인 비율은 100% 이하여야 합니다")
+
+    method_existing = existing.get("discountMethod") if isinstance(existing, dict) else None
+    method_existing = method_existing if isinstance(method_existing, dict) else {}
+    start_raw = spec.get("startDate") or method_existing.get("startDate")
+    end_raw = spec.get("endDate") or method_existing.get("endDate")
+
+    method: Dict[str, Any] = {"value": value, "unitType": unit}
+    if start_raw:
+        method["startDate"] = _normalize_discount_date(start_raw, "start")
+    if end_raw:
+        method["endDate"] = _normalize_discount_date(end_raw, "end")
+    if method.get("startDate") and method.get("endDate") and method["endDate"] <= method["startDate"]:
+        raise HTTPException(status_code=400, detail="할인 종료일이 시작일보다 뒤여야 합니다")
+    return {"discountMethod": method}
+
+
+def summarize_product(snapshot: dict, origin_product_no: Optional[int] = None) -> dict:
+    """원상품 조회/수정 응답을 현황판이 쓰는 얇은 형태로 바꿉니다."""
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    origin = snapshot.get("originProduct") if isinstance(snapshot.get("originProduct"), dict) else {}
+    channel = snapshot.get("smartstoreChannelProduct") if isinstance(snapshot.get("smartstoreChannelProduct"), dict) else {}
+    detail = origin.get("detailAttribute") if isinstance(origin.get("detailAttribute"), dict) else {}
+    benefit = origin.get("customerBenefit") if isinstance(origin.get("customerBenefit"), dict) else {}
+
+    discount = _discount_view(benefit.get("immediateDiscountPolicy"))
+    price = _to_int(origin.get("salePrice"))
+    if discount:
+        if discount["unitType"] == "PERCENT":
+            effective = max(0, int(round(price * (100 - discount["value"]) / 100)))
+        else:
+            effective = max(0, price - discount["value"])
+    else:
+        effective = price
+
+    options = detail.get("optionInfo") if isinstance(detail.get("optionInfo"), dict) else {}
+    combos = options.get("optionCombinations")
+    combos = combos if isinstance(combos, list) else []
+    standards = options.get("optionStandards")
+    standards = standards if isinstance(standards, list) else []
+    status = str(origin.get("statusType") or "")
+    display = str(channel.get("channelProductDisplayStatusType") or "")
+    no = origin_product_no if origin_product_no is not None else snapshot.get("originProductNo")
+
+    return {
+        "originProductNo": str(no if no is not None else ""),
+        "smartstoreChannelProductNo": str(snapshot.get("smartstoreChannelProductNo") or ""),
+        "name": str(origin.get("name") or ""),
+        "channelProductName": channel.get("channelProductName"),
+        "salePrice": price,
+        "stockQuantity": None if origin.get("stockQuantity") is None else _to_int(origin.get("stockQuantity")),
+        "immediateDiscount": discount,
+        "effectivePrice": effective,
+        "leafCategoryId": str(origin.get("leafCategoryId") or ""),
+        "statusType": status,
+        "statusLabel": product_status_label(status),
+        "displayStatusType": display,
+        "displayLabel": PRODUCT_DISPLAY_LABEL.get(display, display),
+        "hasOptions": bool(combos or standards),
+        "optionCount": len(combos) + len(standards),
+        "optionStockSum": sum(_to_int(o.get("stockQuantity")) for o in combos + standards
+                              if isinstance(o, dict)),
+        "saleStartDate": origin.get("saleStartDate"),
+        "saleEndDate": origin.get("saleEndDate"),
+        "editableStatusTypes": sorted(PRODUCT_STATUS_EDITABLE),
+        "editableDisplayStatusTypes": sorted(PRODUCT_DISPLAY_EDITABLE),
+    }
+
+
+def _has_catalog(origin: dict) -> bool:
+    detail = origin.get("detailAttribute") if isinstance(origin.get("detailAttribute"), dict) else {}
+    search = detail.get("naverShoppingSearchInfo") if isinstance(detail.get("naverShoppingSearchInfo"), dict) else {}
+    return bool(search.get("modelId") or search.get("catalogMatchingYn"))
+
+
+def build_origin_product_update(snapshot: dict, body: "ProductPatchBody") -> Tuple[dict, Dict[str, Any], List[str]]:
+    """조회 결과 + 요청 필드 → 원상품 수정(PUT) 본문·변경 내역·주의사항.
+
+    - 요청에 없는 항목은 조회 결과 그대로 되돌려 보내 기존 값을 유지합니다.
+    - detailContent / productInfoProvidedNotice / leafCategoryId / stockQuantity 는
+      생략만으로 기존 값이 유지되는 필드라서, 바꿀 때만 본문에 넣습니다.
+    """
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("originProduct"), dict) \
+            or not snapshot["originProduct"]:
+        raise NaverError("네이버 응답에 원상품 정보(originProduct)가 없습니다", code="BAD_RESPONSE")
+    channel_src = snapshot.get("smartstoreChannelProduct")
+    if not isinstance(channel_src, dict) or not channel_src:
+        raise NaverError("스마트스토어 채널상품 정보(smartstoreChannelProduct)가 없어 수정할 수 없습니다",
+                         code="BAD_RESPONSE")
+
+    original = snapshot["originProduct"]
+    origin = copy.deepcopy(original)
+    channel = copy.deepcopy(channel_src)
+    warnings: List[str] = []
+    changes: Dict[str, Any] = {}
+
+    missing = [k for k in ("name", "images", "salePrice", "detailAttribute", "statusType")
+               if k not in origin]
+    if missing:
+        raise NaverError("원상품 정보에 수정에 필요한 항목이 없습니다: " + ", ".join(missing),
+                         code="BAD_RESPONSE")
+
+    # ── 요청에서 빼야 하는 필드 정리 ──
+    origin.pop("detailContent", None)          # 생략 시 기존 상세(스마트에디터 ONE 포함) 유지
+    detail = origin.get("detailAttribute")
+    if isinstance(detail, dict):
+        detail.pop("productInfoProvidedNotice", None)      # 생략 시 기존 고시 정보 유지
+        search = detail.get("naverShoppingSearchInfo")
+        if isinstance(search, dict):
+            search.pop("catalogMatchingYn", None)          # 조회 전용
+            search.pop("matchedCatalogId", None)           # 조회 전용
+    benefit = origin.get("customerBenefit")
+    if isinstance(benefit, dict):
+        benefit.pop("promotionDiscountPolicies", None)     # 조회 전용(생략 시 기존 값 유지)
+    origin.pop("leafCategoryId", None)         # 생략 시 기존 값 유지 → 바꿀 때만 넣습니다
+    origin.pop("stockQuantity", None)          # 생략 시 기존 재고 유지 → 바꿀 때만 넣습니다
+
+    # ── 상품명 ──
+    if body.name is not None:
+        name = str(body.name).strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="상품명(name)을 비울 수 없습니다")
+        if len(name) > 100:
+            raise HTTPException(status_code=400, detail="상품명은 100자 이하여야 합니다")
+        changes["name"] = {"before": original.get("name"), "after": name}
+        origin["name"] = name
+
+    # ── 판매가 ──
+    if body.salePrice is not None:
+        price = _to_int(body.salePrice, -1)
+        if not 1 <= price <= 999_999_990:
+            raise HTTPException(status_code=400, detail="판매가(salePrice)는 1~999,999,990원 사이여야 합니다")
+        changes["salePrice"] = {"before": _to_int(original.get("salePrice")), "after": price}
+        origin["salePrice"] = price
+    sale_price_now = _to_int(origin.get("salePrice"))
+
+    # ── 카테고리 ──
+    if body.leafCategoryId is not None:
+        category = str(body.leafCategoryId).strip()
+        if not re.fullmatch(r"\d+", category):
+            raise HTTPException(status_code=400, detail="카테고리 ID(leafCategoryId)는 숫자여야 합니다")
+        changes["leafCategoryId"] = {"before": str(original.get("leafCategoryId") or ""), "after": category}
+        origin["leafCategoryId"] = category
+        if _has_catalog(origin):
+            warnings.append("카탈로그(모델)에 연결된 상품이라 카테고리 변경이 무시되거나 거절될 수 있습니다.")
+
+    # ── 재고 ──
+    cur_stock = original.get("stockQuantity")
+    cur_stock = None if cur_stock is None else _to_int(cur_stock)
+    if body.stockQuantity is not None:
+        stock = _to_int(body.stockQuantity, -1)
+        if not 0 <= stock <= 99_999_999:
+            raise HTTPException(status_code=400, detail="재고 수량(stockQuantity)은 0~99,999,999 사이여야 합니다")
+        changes["stockQuantity"] = {"before": cur_stock, "after": stock}
+        origin["stockQuantity"] = stock
+
+    # ── 판매상태 (수정 API 는 SALE / SUSPENSION 만 허용, 품절은 재고 0 으로 표현) ──
+    cur_status = str(original.get("statusType") or "")
+    req_status = str(body.statusType or "").strip().upper() or None
+    if "statusType" in body.model_fields_set and req_status is None:
+        raise HTTPException(status_code=400,
+                            detail="statusType 이 비어 있습니다 (SALE·SUSPENSION·OUTOFSTOCK 중 하나)")
+    if req_status is not None and req_status not in PRODUCT_STATUS_EDITABLE:
+        raise HTTPException(
+            status_code=400,
+            detail="statusType 은 SALE(판매중)·SUSPENSION(판매중지)·OUTOFSTOCK(품절)만 지원합니다. "
+                   "판매대기·판매종료 등은 스마트스토어센터에서 바꿔 주세요.")
+    if req_status == "OUTOFSTOCK":
+        if body.stockQuantity is None:
+            changes["stockQuantity"] = {"before": cur_stock, "after": 0}
+            origin["stockQuantity"] = 0
+        origin["statusType"] = "SALE"
+        warnings.append("품절은 재고 0으로 저장됩니다(네이버 규칙) — 상태 코드 OUTOFSTOCK은 전송하지 않았습니다.")
+    elif req_status is not None:
+        origin["statusType"] = req_status
+    elif cur_status in ("SALE", "OUTOFSTOCK"):
+        origin["statusType"] = "SALE"
+    elif cur_status == "SUSPENSION":
+        origin["statusType"] = "SUSPENSION"
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="이 상품은 판매상태가 {} 라서 이 API로 수정할 수 없습니다. "
+                   "스마트스토어센터에서 상태를 바꾸거나 statusType 을 함께 보내 주세요."
+                   .format(product_status_label(cur_status)))
+
+    result_stock = origin.get("stockQuantity", cur_stock)
+    if req_status == "SALE" and (result_stock or 0) <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="판매중으로 바꾸려면 재고 수량(stockQuantity)을 1개 이상 함께 보내야 합니다")
+    if origin["statusType"] == "SALE" and result_stock is not None and result_stock == 0:
+        if cur_status == "OUTOFSTOCK" and body.stockQuantity is None:
+            # 품절 상태에서 다른 항목만 고치는 경우: 재고 0을 명시해 상태를 그대로 둡니다.
+            origin["stockQuantity"] = 0
+        warnings.append("재고가 0이라 실제로는 품절(OUTOFSTOCK)로 저장됩니다.")
+    if req_status is not None and req_status != cur_status:
+        changes["statusType"] = {"before": cur_status, "after": req_status}
+
+    # ── 전시상태 (스마트스토어 채널) ──
+    cur_display = channel.get("channelProductDisplayStatusType")
+    if body.displayStatusType is not None:
+        display = str(body.displayStatusType).strip().upper()
+        if display not in PRODUCT_DISPLAY_EDITABLE:
+            raise HTTPException(status_code=400,
+                                detail="displayStatusType 은 ON(전시중)·SUSPENSION(전시중지)·WAIT(전시대기)만 됩니다")
+        changes["displayStatusType"] = {"before": cur_display, "after": display}
+        channel["channelProductDisplayStatusType"] = display
+    if channel.get("channelProductDisplayStatusType") not in PRODUCT_DISPLAY_EDITABLE:
+        channel["channelProductDisplayStatusType"] = "ON"
+    if not isinstance(channel.get("naverShoppingRegistration"), bool):
+        channel["naverShoppingRegistration"] = False
+
+    # ── 즉시할인 ──
+    fields = body.model_fields_set
+    discount_key = None
+    if "immediateDiscount" in fields:
+        discount_key = "immediateDiscount"
+    if "immediateDiscountPolicy" in fields:
+        if discount_key:
+            raise HTTPException(status_code=400,
+                                detail="immediateDiscount 와 immediateDiscountPolicy 중 하나만 보내 주세요")
+        discount_key = "immediateDiscountPolicy"
+    clear_discount = bool(body.clearImmediateDiscount)
+    if discount_key and getattr(body, discount_key) is None:
+        clear_discount = True
+
+    benefit = origin.get("customerBenefit")
+    benefit = benefit if isinstance(benefit, dict) else None
+    current_policy = benefit.get("immediateDiscountPolicy") if benefit else None
+    if clear_discount:
+        if benefit is not None:
+            benefit.pop("immediateDiscountPolicy", None)
+        changes["immediateDiscount"] = {"before": _discount_view(current_policy), "after": None}
+    elif discount_key:
+        policy = build_discount_policy(getattr(body, discount_key), current_policy, sale_price_now)
+        if benefit is None:
+            benefit = origin.get("customerBenefit")
+            benefit = benefit if isinstance(benefit, dict) else {}
+            origin["customerBenefit"] = benefit
+        benefit["immediateDiscountPolicy"] = policy
+        changes["immediateDiscount"] = {"before": _discount_view(current_policy),
+                                        "after": _discount_view(policy)}
+    if isinstance(origin.get("customerBenefit"), dict) and not origin["customerBenefit"]:
+        origin.pop("customerBenefit", None)
+
+    # ── 옵션 상품 안내 ──
+    if isinstance(detail, dict):
+        option_info = detail.get("optionInfo") if isinstance(detail.get("optionInfo"), dict) else {}
+        combos = option_info.get("optionCombinations") if isinstance(option_info.get("optionCombinations"), list) else []
+        standards = option_info.get("optionStandards") if isinstance(option_info.get("optionStandards"), list) else []
+        if (combos or standards) and body.stockQuantity is not None:
+            warnings.append("옵션 상품입니다. 상품 전체 재고만 바뀌고 옵션별 재고는 그대로입니다 "
+                            "(옵션 재고는 스마트스토어센터 또는 옵션 재고 변경 API에서).")
+
+    body_out: Dict[str, Any] = {"originProduct": origin, "smartstoreChannelProduct": channel}
+    window = snapshot.get("windowChannelProduct")
+    if isinstance(window, dict) and window.get("channelNo"):
+        body_out["windowChannelProduct"] = copy.deepcopy(window)
+    if isinstance(snapshot.get("groupProduct"), dict):
+        warnings.append("그룹상품입니다. 그룹 정보는 수정 요청에 넣지 않았습니다(원상품만 수정).")
+    return body_out, changes, warnings
+
+
+def _preview_request(body_out: dict) -> dict:
+    """dryRun 응답용 요약 (전체 본문은 너무 큽니다)."""
+    origin = body_out.get("originProduct") or {}
+    channel = body_out.get("smartstoreChannelProduct") or {}
+    return {
+        "name": origin.get("name"),
+        "salePrice": origin.get("salePrice"),
+        "stockQuantity": origin.get("stockQuantity"),
+        "statusType": origin.get("statusType"),
+        "leafCategoryId": origin.get("leafCategoryId"),
+        "displayStatusType": channel.get("channelProductDisplayStatusType"),
+        "immediateDiscount": _discount_view((origin.get("customerBenefit") or {}).get("immediateDiscountPolicy")),
+        "detailContentIncluded": "detailContent" in origin,
+    }
+
+
+async def _load_product_snapshot(no: int, fresh: bool = False) -> Tuple[dict, bool]:
+    """원상품 조회 (짧은 캐시). fresh=True 면 캐시를 건너뜁니다."""
+    if not fresh:
+        hit = _cache_get_product(no)
+        if hit is not None:
+            return hit, True
+    snapshot = await naver.origin_product(no)
+    _cache_put_product(no, snapshot)
+    return snapshot, False
 
 
 # ─────────────────────────── 집계 ───────────────────────────
@@ -809,7 +1258,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "PUT", "OPTIONS"],
     allow_headers=["X-Dashboard-Pin", "Content-Type"],
     max_age=600,
 )
@@ -837,6 +1286,23 @@ class ManualBody(BaseModel):
     adCost: int = Field(default=0, ge=0, le=10 ** 9)
     otherCost: int = Field(default=0, ge=0, le=10 ** 9)
     memo: str = Field(default="", max_length=200)
+
+
+class ProductPatchBody(BaseModel):
+    """상품 부분 수정 요청. 보낸 항목만 바꾸고 나머지는 조회 값 그대로 유지합니다."""
+
+    name: Optional[str] = Field(default=None, max_length=100)
+    salePrice: Optional[int] = None
+    stockQuantity: Optional[int] = None
+    leafCategoryId: Optional[Any] = None
+    statusType: Optional[str] = Field(default=None, max_length=20)
+    displayStatusType: Optional[str] = Field(default=None, max_length=20)
+    immediateDiscount: Optional[Any] = None
+    immediateDiscountPolicy: Optional[Any] = None
+    clearImmediateDiscount: bool = False
+    dryRun: bool = False
+
+    model_config = {"extra": "forbid"}
 
 
 @app.get("/")
@@ -983,3 +1449,101 @@ async def post_manual(body: ManualBody, request: Request,
     except Exception as exc:
         raise HTTPException(status_code=500, detail="수기 데이터를 저장하지 못했습니다: {}".format(exc))
     return {"ok": True, "month": body.month, "manual": manual_for(body.month)}
+
+
+# ─────────────────────────── 상품 조회·수정 엔드포인트 ───────────────────────────
+@app.get("/api/products/{origin_product_no}")
+async def get_product(origin_product_no: str, request: Request,
+                      raw: int = Query(default=0),
+                      fresh: int = Query(default=0),
+                      x_dashboard_pin: Optional[str] = Header(default=None)) -> dict:
+    """원상품 상세 조회 — 현재 가격·즉시할인·재고·카테고리·판매/전시상태를 봅니다."""
+    require_pin(x_dashboard_pin, request)
+    no = parse_origin_product_no(origin_product_no)
+    snapshot, cached = await _load_product_snapshot(no, fresh=bool(fresh))
+    payload: Dict[str, Any] = {
+        "ok": True,
+        "version": VERSION,
+        "originProductNo": no,
+        "product": summarize_product(snapshot, no),
+        "cached": cached,
+        "fetchedAt": _now().isoformat(timespec="seconds"),
+    }
+    if raw:
+        payload["raw"] = snapshot
+    return payload
+
+
+@app.patch("/api/products/{origin_product_no}")
+@app.put("/api/products/{origin_product_no}")
+async def patch_product(origin_product_no: str, body: ProductPatchBody, request: Request,
+                        x_dashboard_pin: Optional[str] = Header(default=None)) -> dict:
+    """원상품 부분 수정 — 조회 결과에 요청 값만 병합해 PUT 으로 저장합니다.
+
+    지원: name(상품명), salePrice(판매가), stockQuantity(재고), leafCategoryId(카테고리),
+          statusType(판매상태 SALE·SUSPENSION·OUTOFSTOCK),
+          displayStatusType(전시상태 ON·SUSPENSION·WAIT),
+          immediateDiscount(즉시할인 {value, unitType} 또는 원 단위 숫자, null 이면 해제)
+    """
+    require_pin(x_dashboard_pin, request)
+    no = parse_origin_product_no(origin_product_no)
+    touched = set(body.model_fields_set) & set(PRODUCT_PATCH_FIELDS)
+    if not touched:
+        raise HTTPException(
+            status_code=400,
+            detail="수정할 항목이 없습니다 (name·salePrice·stockQuantity·leafCategoryId·"
+                   "statusType·displayStatusType·immediateDiscount 중 하나 이상)")
+
+    # 병합 기준은 항상 최신 값이어야 합니다(캐시 사용 안 함).
+    try:
+        snapshot, _ = await _load_product_snapshot(no, fresh=True)
+        body_out, changes, warnings = build_origin_product_update(snapshot, body)
+        effective = {k: v for k, v in changes.items() if not _same(v.get("before"), v.get("after"))}
+
+        if body.dryRun:
+            return {
+                "ok": True,
+                "dryRun": True,
+                "version": VERSION,
+                "originProductNo": no,
+                "changes": effective,
+                "requestPreview": _preview_request(body_out),
+                "warnings": warnings,
+            }
+
+        if not effective:
+            return {
+                "ok": True,
+                "changed": False,
+                "version": VERSION,
+                "originProductNo": no,
+                "product": summarize_product(snapshot, no),
+                "message": "이미 요청한 값과 같습니다 (네이버 API 호출 없음)",
+            }
+
+        result = await naver.update_origin_product(no, body_out)
+    except NaverError:
+        invalidate_product_cache(no)      # 실패해도 다음 조회는 최신 값으로
+        raise
+
+    invalidate_product_cache(no)
+    if isinstance(result, dict) and isinstance(result.get("originProduct"), dict):
+        _cache_put_product(no, result)    # 수정 응답으로 캐시를 새 값으로 채웁니다
+        product = summarize_product(result, no)
+    elif isinstance(result, dict) and result.get("originProductNo"):
+        # 응답 본문이 요약만 오는 경우: 보낸 본문 기준으로 보여 줍니다.
+        product = summarize_product(body_out, no)
+    else:
+        product = summarize_product(body_out, no)
+
+    log.info("상품 수정 완료 originProductNo=%s fields=%s", no, sorted(effective))
+    return {
+        "ok": True,
+        "changed": True,
+        "version": VERSION,
+        "originProductNo": no,
+        "changes": effective,
+        "product": product,
+        "warnings": warnings,
+        "cacheCleared": True,
+    }

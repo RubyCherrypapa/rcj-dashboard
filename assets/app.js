@@ -755,6 +755,15 @@
         .filter(Boolean).join(' · ');
       body.append(top, note);
       row.append(qty, body);
+      if (p.originProductNo) {
+        const edit = document.createElement('button');
+        edit.type = 'button';
+        edit.className = 'stockItem__edit';
+        edit.dataset.edit = p.originProductNo;
+        edit.setAttribute('aria-label', p.productName + ' 수정');
+        edit.textContent = '수정';
+        row.append(edit);
+      }
       list.appendChild(row);
     });
 
@@ -1052,6 +1061,146 @@
     if (state.pin) loadSummary(state.month || monthKey(), { silent: false });
   }
 
+  /* ── 상품 수정 시트 ─────────────────────────── */
+  const pf = { no: null, product: null };
+
+  function closeProductSheet() {
+    $('#productSheet').hidden = true;
+    pf.no = null;
+    pf.product = null;
+  }
+
+  function patchLocalStock(no, product) {
+    Object.values(state.live.byMonth).forEach((live) => {
+      const items = live?.naver?.stock?.items;
+      if (!Array.isArray(items)) return;
+      items.forEach((it) => {
+        if (String(it.originProductNo) !== String(no)) return;
+        if (product.name) it.productName = product.name;
+        if (typeof product.salePrice === 'number') it.salePrice = product.salePrice;
+        if (product.stockQuantity !== null && product.stockQuantity !== undefined) it.stock = product.stockQuantity;
+        if (product.statusType) {
+          it.status = product.statusType;
+          it.statusLabel = product.statusLabel;
+        }
+      });
+    });
+    renderStockLive();
+  }
+
+  async function openProductSheet(no) {
+    pf.no = String(no);
+    pf.product = null;
+    $('#productSheetTitle').textContent = '상품 수정';
+    $('#productSheetDesc').textContent = '상품 정보를 불러오는 중…';
+    $('#pfName').value = '';
+    $('#pfPrice').value = '';
+    $('#pfStock').value = '';
+    $('#pfDiscount').value = '';
+    $('#pfStatus').value = 'SALE';
+    $('#pfDisplay').value = 'ON';
+    $('#pfResult').textContent = '—';
+    $('#pfSave').disabled = true;
+    $('#productSheet').hidden = false;
+
+    try {
+      const res = await apiFetch('/api/products/' + encodeURIComponent(no) + '?fresh=1', { timeout: 30000 });
+      if (res.status === 401) throw new Error('PIN_MISMATCH');
+      if (!res.ok || !res.payload) {
+        const msg = res.payload?.error?.message || res.payload?.detail || ('상품을 불러오지 못했어요 (HTTP ' + res.status + ')');
+        throw new Error(msg);
+      }
+      const p = res.payload.product || {};
+      pf.product = p;
+      $('#productSheetDesc').textContent = '원상품 ' + (p.originProductNo || no) +
+        ' · ' + (p.statusLabel || '상태미확인') + ' / ' + (p.displayLabel || '전시상태 미확인');
+      $('#pfName').value = p.name || '';
+      $('#pfPrice').value = digits(p.salePrice);
+      $('#pfStock').value = p.stockQuantity === null || p.stockQuantity === undefined ? '' : digits(p.stockQuantity);
+      $('#pfDiscount').value = p.immediateDiscount && p.immediateDiscount.unitType === 'WON'
+        ? digits(p.immediateDiscount.value) : '';
+      $('#pfStatus').value = ['SALE', 'SUSPENSION', 'OUTOFSTOCK'].includes(p.statusType) ? p.statusType : 'SALE';
+      $('#pfDisplay').value = ['ON', 'SUSPENSION', 'WAIT'].includes(p.displayStatusType) ? p.displayStatusType : 'ON';
+      $('#pfResult').textContent = [
+        p.hasOptions ? '옵션 상품 · 재고는 상품 전체 기준' : '',
+        p.immediateDiscount ? '즉시할인 ' + won(p.immediateDiscount.value) : '',
+        p.effectivePrice && p.effectivePrice !== p.salePrice ? '실판매가 ' + won(p.effectivePrice) : ''
+      ].filter(Boolean).join(' · ') || '—';
+      $('#pfSave').disabled = false;
+    } catch (err) {
+      $('#productSheetDesc').textContent = '불러오기 실패';
+      $('#pfResult').textContent = err.message === 'PIN_MISMATCH'
+        ? '서버 PIN이 잠금 PIN과 달라요 · 설정에서 확인'
+        : describeApiError(err);
+    }
+  }
+
+  async function saveProduct() {
+    if (!pf.product || !pf.no) return;
+    const p = pf.product;
+    const patch = {};
+
+    const name = ($('#pfName').value || '').trim();
+    if (name && name !== p.name) patch.name = name;
+    const price = digits($('#pfPrice').value);
+    if (price && Number(price) !== p.salePrice) patch.salePrice = Number(price);
+    const stockRaw = digits($('#pfStock').value);
+    if (stockRaw !== '' && Number(stockRaw) !== p.stockQuantity) patch.stockQuantity = Number(stockRaw);
+
+    const currentDiscount = p.immediateDiscount && p.immediateDiscount.unitType === 'WON' ? p.immediateDiscount.value : 0;
+    const discountRaw = digits($('#pfDiscount').value);
+    if (discountRaw !== '' && Number(discountRaw) !== currentDiscount) {
+      patch.immediateDiscount = { value: Number(discountRaw), unitType: 'WON' };
+    } else if (discountRaw === '' && currentDiscount) {
+      patch.clearImmediateDiscount = true;
+    }
+
+    if ($('#pfStatus').value !== p.statusType) patch.statusType = $('#pfStatus').value;
+    if ($('#pfDisplay').value !== p.displayStatusType) patch.displayStatusType = $('#pfDisplay').value;
+
+    if (!Object.keys(patch).length) {
+      $('#pfResult').textContent = '바뀐 값이 없습니다.';
+      return;
+    }
+
+    const btn = $('#pfSave');
+    btn.disabled = true;
+    $('#pfResult').textContent = '저장 중…';
+    try {
+      const res = await apiFetch('/api/products/' + encodeURIComponent(pf.no), {
+        method: 'PATCH', body: patch, timeout: 60000
+      });
+      const payload = res.payload || {};
+      if (res.status === 401) throw new Error('PIN_MISMATCH');
+      if (!res.ok) {
+        throw new Error(payload?.error?.message || payload?.detail || ('저장 실패 (HTTP ' + res.status + ')'));
+      }
+      const after = payload.product || null;
+      if (after) {
+        pf.product = after;
+        patchLocalStock(pf.no, after);
+      }
+      const warns = payload.warnings || [];
+      if (payload.changed === false) {
+        $('#pfResult').textContent = '이미 같은 값이었어요.';
+        toast('바뀐 값이 없었어요');
+      } else {
+        $('#pfResult').textContent = '저장했어요' +
+          (after ? ' · ' + after.statusLabel + ' / ' + after.displayLabel : '') +
+          (warns.length ? '\n' + warns[0] : '');
+        toast('상품을 저장했어요');
+        setTimeout(closeProductSheet, 1100);
+      }
+    } catch (err) {
+      $('#pfResult').textContent = err.message === 'PIN_MISMATCH'
+        ? '서버 PIN이 잠금 PIN과 달라요 · 설정에서 확인'
+        : ((err && err.message) || describeApiError(err));
+      toast('저장 실패');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   /* ── 이벤트 ───────────────────────────── */
   function bind() {
     $('#keypad').addEventListener('click', (e) => {
@@ -1104,6 +1253,18 @@
     document.querySelectorAll('[data-close]').forEach((el) => el.addEventListener('click', closeSettings));
     $('#apiTest').addEventListener('click', testApi);
     $('#apiSave').addEventListener('click', saveApi);
+
+    // 상품 수정 시트
+    document.addEventListener('click', (e) => {
+      const edit = e.target.closest('[data-edit]');
+      if (edit) openProductSheet(edit.dataset.edit);
+    });
+    document.querySelectorAll('[data-close-product]').forEach((el) => el.addEventListener('click', closeProductSheet));
+    $('#pfClose').addEventListener('click', closeProductSheet);
+    $('#pfSave').addEventListener('click', saveProduct);
+    $('#pfStatus').addEventListener('change', () => {
+      if ($('#pfStatus').value === 'OUTOFSTOCK') $('#pfStock').value = '0';
+    });
     $('#manualSave').addEventListener('click', saveManual);
     bindManualInputs();
 
