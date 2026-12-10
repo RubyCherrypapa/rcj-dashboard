@@ -1354,6 +1354,7 @@ def build_option_stock_update(snapshot: dict, body: "OptionStockBody", no: int) 
     selected: Dict[str, List[dict]] = {"COMBINATION": [], "STANDARD": []}
     changes_options: List[dict] = []
     seen: Dict[int, None] = {}
+    sent_stock: set = set()          # 재고 수량을 직접 보낸 옵션 id
     for item in parse_option_stock_body(body):
         unknown = sorted(set(item) - set(OPTION_STOCK_ENTRY_FIELDS))
         if unknown:
@@ -1379,6 +1380,7 @@ def build_option_stock_update(snapshot: dict, body: "OptionStockBody", no: int) 
 
         after: Dict[str, Any] = {"id": oid}
         if "stockQuantity" in item:
+            sent_stock.add(oid)
             stock = _strict_int(item.get("stockQuantity"), "stockQuantity")
             if not 0 <= stock <= MAX_OPTION_STOCK:
                 raise HTTPException(status_code=400,
@@ -1427,12 +1429,13 @@ def build_option_stock_update(snapshot: dict, body: "OptionStockBody", no: int) 
     use_out: Optional[bool] = True if use_flag is True else None
     if use_now is False:
         # 재고 관리가 꺼진 상품은 '모든 옵션의 재고'를 함께 보내야 네이버가 받아 줍니다.
-        missing = [oid for oid in sorted(known) if oid not in seen]
+        # (기존 재고 값이 없는 상태라 생략하면 0 으로 채워져 대량 품절이 될 수 있습니다.)
+        missing = [oid for oid in sorted(known) if oid not in sent_stock]
         if missing:
             raise HTTPException(
                 status_code=400,
-                detail="이 상품은 옵션 재고 수량 관리가 꺼진 상태(useStockManagement=false)라 모든 옵션의 "
-                       "재고를 함께 보내야 합니다 — 빠진 옵션 id: {}".format(
+                detail="이 상품은 옵션 재고 수량 관리가 꺼진 상태(useStockManagement=false)라 "
+                       "모든 옵션의 재고수량(stockQuantity)을 함께 보내야 합니다 — 빠진 옵션 id: {}".format(
                            ", ".join(str(m) for m in missing[:20])))
         use_out = True
         warnings.append("옵션 재고 수량 관리가 꺼진 상품이라 이번 요청으로 켜집니다(useStockManagement=true).")

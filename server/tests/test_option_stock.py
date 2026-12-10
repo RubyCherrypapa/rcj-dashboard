@@ -304,6 +304,16 @@ def test_use_stock_management_false_needs_all_options(client, stub):
     assert stub.option_put_calls == 0
 
 
+def test_use_stock_management_false_needs_explicit_stock(client, stub):
+    stub.snapshot = option_snapshot(use_stock=False)
+    # 모든 옵션 id 를 보냈더라도 재고 수량을 생략하면 0 으로 채워질 수 있어 막습니다.
+    res = client.put(URL, json={"optionCombinations": [
+        {"id": 1, "stockQuantity": 5}, {"id": 2, "price": 0}]}, headers=PIN)
+    assert res.status_code == 400
+    assert "stockQuantity" in res.json()["detail"]
+    assert stub.option_put_calls == 0
+
+
 def test_use_stock_management_false_with_all_options_turns_on(client, stub):
     stub.snapshot = option_snapshot(use_stock=False)
     res = client.put(URL, json={"optionCombinations": [

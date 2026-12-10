@@ -199,8 +199,9 @@ curl -s -X PUT -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" \
   (옵션가를 보내야 하므로 `productSalePrice` 도 기존 판매가로 함께 보냅니다 — 판매가는 바뀌지 않습니다.)
 - **400 으로 막는 것**: 음수·범위 밖 재고, 빈 목록, 없는 옵션 id, 중복 id, 알 수 없는 항목,
   옵션이 없는 상품, 옵션가 때문에 실판매가가 0원 미만이 되는 요청, `useStockManagement=false`.
-- **옵션 재고 관리가 꺼진 상품**(`useStockManagement=false`): 일부 옵션만 보내면 네이버가 거절하므로,
-  모든 옵션 id 를 함께 보내야 합니다(그때 `useStockManagement=true` 로 켜지며 `warnings` 에 안내).
+- **옵션 재고 관리가 꺼진 상품**(`useStockManagement=false`): 일부 옵션만 보내면 네이버가 거절하고,
+  기존 재고 값이 없어 생략하면 0 으로 채워지므로, **모든 옵션 id 와 stockQuantity** 를 함께 보내야 합니다
+  (그때 `useStockManagement=true` 로 켜지며 `warnings` 에 안내).
 - 재고가 모두 0이 되면 네이버가 상품을 자동 품절(OUTOFSTOCK)로 바꾸고, 다시 채우면 판매중으로 돌아옵니다
   (화면 반영은 캐시 때문에 조금 늦을 수 있습니다).
 - 같은 값만 보내면 `changed:false` 로 네이버를 호출하지 않습니다.
@@ -275,7 +276,7 @@ sudo systemctl restart rcj-api
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt pytest
-.venv/bin/python -m pytest tests -q     # 가짜 네이버 API 로 131개 항목 검증
+.venv/bin/python -m pytest tests -q     # 가짜 네이버 API 로 132개 항목 검증
 ```
 
 테스트는 실제 네이버 키 없이 돌아갑니다. PIN 인증 실패, 단건 조회, 부분 수정(상품명·판매가·
