@@ -42,7 +42,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 # ─────────────────────────── 설정 ───────────────────────────
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 SERVICE = "RCJ 루체파파 네이버 API 중계"
 KST = timezone(timedelta(hours=9))
 BASE_DIR = Path(__file__).resolve().parent
@@ -321,7 +321,7 @@ class NaverClient:
     async def request(self, method: str, path: str, *, params: Optional[dict] = None,
                       json_body: Optional[dict] = None,
                       files: Optional[List[Tuple[str, Tuple[str, bytes, str]]]] = None,
-                      retry_auth: bool = True) -> dict:
+                      retry_auth: bool = True, allow_empty: bool = False) -> dict:
         token = await self.token()
         await self._rl.wait()
         http = await self.http()
@@ -337,7 +337,7 @@ class NaverClient:
         if res.status_code == 401 and retry_auth:
             await self.token(force=True)
             return await self.request(method, path, params=params, json_body=json_body,
-                                      files=files, retry_auth=False)
+                                      files=files, retry_auth=False, allow_empty=allow_empty)
         if res.status_code >= 400:
             code = "HTTP_{}".format(res.status_code)
             message = _short_body(res)
@@ -363,6 +363,9 @@ class NaverClient:
         try:
             return res.json()
         except Exception:
+            # 본문 없이 200/204 만 오는 수정 API 는 성공으로 봅니다.
+            if allow_empty and not (res.text or "").strip():
+                return {}
             raise NaverError("네이버 API 응답을 해석하지 못했습니다", code="BAD_RESPONSE")
 
     # ── 주문 ──
@@ -440,6 +443,17 @@ class NaverClient:
         return await self.request(
             "PUT", "/v2/products/origin-products/{}".format(int(origin_product_no)),
             json_body=body)
+
+    async def update_option_stock(self, origin_product_no: int, body: dict) -> dict:
+        """상품 옵션 재고 변경: PUT /v1/products/origin-products/{originProductNo}/option-stock
+
+        원상품 수정(PUT /v2)과 달리 '보낸 옵션만' 반영되고 보내지 않은 필드는 기존 값이
+        유지됩니다. 다만 optionCombinations/optionStandards 안의 stockQuantity·price 는
+        생략하면 0, usable 은 생략하면 true 로 바뀌므로 호출 전에 기존 값을 병합해야 합니다.
+        """
+        return await self.request(
+            "PUT", "/v1/products/origin-products/{}/option-stock".format(int(origin_product_no)),
+            json_body=body, allow_empty=True)
 
     # ── 상품 이미지 다건 등록 ──
     async def upload_images(self, files: List[Tuple[str, bytes, str]]) -> dict:
@@ -857,6 +871,55 @@ def build_discount_policy(spec: Any, existing: Any, sale_price: int) -> dict:
     return {"discountMethod": method}
 
 
+def _option_info(snapshot: dict) -> dict:
+    """조회 결과의 originProduct.detailAttribute.optionInfo (없으면 빈 dict)."""
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    origin = snapshot.get("originProduct") if isinstance(snapshot.get("originProduct"), dict) else {}
+    detail = origin.get("detailAttribute") if isinstance(origin.get("detailAttribute"), dict) else {}
+    info = detail.get("optionInfo")
+    return info if isinstance(info, dict) else {}
+
+
+def _option_list(info: dict, key: str) -> List[dict]:
+    value = info.get(key)
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _option_groups(snapshot: dict) -> Tuple[List[dict], List[dict], Optional[bool]]:
+    """(조합형 옵션, 표준형 옵션, 옵션 재고 수량 관리 사용 여부)."""
+    info = _option_info(snapshot)
+    use = info.get("useStockManagement")
+    return (_option_list(info, "optionCombinations"),
+            _option_list(info, "optionStandards"),
+            use if isinstance(use, bool) else None)
+
+
+def _option_name(entry: dict) -> str:
+    names = [str(entry.get("optionName{}".format(i)) or "").strip() for i in range(1, 5)]
+    return " / ".join(name for name in names if name)
+
+
+def options_view(snapshot: dict) -> List[dict]:
+    """옵션별 재고·옵션가·사용여부 — 현황판이 옵션 id 를 고를 때 쓰는 목록."""
+    combos, standards, _ = _option_groups(snapshot)
+    out: List[dict] = []
+    for kind, entries in (("COMBINATION", combos), ("STANDARD", standards)):
+        for entry in entries:
+            stock = entry.get("stockQuantity")
+            price = entry.get("price")
+            out.append({
+                "id": _to_int(entry.get("id")),
+                "type": kind,
+                "name": _option_name(entry),
+                "stockQuantity": None if stock is None else _to_int(stock),
+                "price": None if price is None else _to_int(price),
+                "usable": True if entry.get("usable") is None else bool(entry.get("usable")),
+            })
+    return out
+
+
 def summarize_product(snapshot: dict, origin_product_no: Optional[int] = None) -> dict:
     """원상품 조회/수정 응답을 현황판이 쓰는 얇은 형태로 바꿉니다."""
     snapshot = snapshot if isinstance(snapshot, dict) else {}
@@ -904,6 +967,8 @@ def summarize_product(snapshot: dict, origin_product_no: Optional[int] = None) -
         "optionCount": len(combos) + len(standards),
         "optionStockSum": sum(_to_int(o.get("stockQuantity")) for o in combos + standards
                               if isinstance(o, dict)),
+        "options": options_view(snapshot),
+        "useStockManagement": options.get("useStockManagement") if isinstance(options.get("useStockManagement"), bool) else None,
         "saleStartDate": origin.get("saleStartDate"),
         "saleEndDate": origin.get("saleEndDate"),
         # v2.2.0 — 상세페이지·이미지 (읽기)
@@ -1140,8 +1205,10 @@ def build_origin_product_update(snapshot: dict, body: "ProductPatchBody") -> Tup
         combos = option_info.get("optionCombinations") if isinstance(option_info.get("optionCombinations"), list) else []
         standards = option_info.get("optionStandards") if isinstance(option_info.get("optionStandards"), list) else []
         if (combos or standards) and body.stockQuantity is not None:
+            product_no = snapshot.get("originProductNo") or snapshot.get("smartstoreChannelProductNo") or "{origin_product_no}"
             warnings.append("옵션 상품입니다. 상품 전체 재고만 바뀌고 옵션별 재고는 그대로입니다 "
-                            "(옵션 재고는 스마트스토어센터 또는 옵션 재고 변경 API에서).")
+                            "(옵션별 재고는 PUT /api/products/{}/option-stock 로 바꿀 수 있습니다)."
+                            .format(product_no))
 
     body_out: Dict[str, Any] = {"originProduct": origin, "smartstoreChannelProduct": channel}
     window = snapshot.get("windowChannelProduct")
@@ -1167,6 +1234,280 @@ def _preview_request(body_out: dict) -> dict:
         "detailContentIncluded": "detailContent" in origin,
         "detailContentLength": len(origin.get("detailContent") or ""),
         "images": images_view(origin.get("images")),
+    }
+
+
+# ─────────────────── 옵션별 재고 수정 (v2.3.0) ───────────────────
+# 네이버 '상품 옵션 재고 변경' API 는 보낸 옵션만 반영하지만, 옵션 안의
+# stockQuantity·price 는 생략하면 0, usable 은 생략하면 true 로 바뀝니다.
+# 그래서 항상 조회 결과와 병합한 뒤 보냅니다.
+# 참고: 커머스API '상품 옵션 재고 변경'(PUT /v1/products/origin-products/{no}/option-stock)
+MAX_OPTION_STOCK = 99_999_999
+MAX_OPTION_PRICE = 999_999_990
+OPTION_STOCK_ENTRY_FIELDS = ("id", "stockQuantity", "price", "usable")
+OPTION_INFO_FIELDS = ("optionCombinations", "optionStandards", "useStockManagement")
+OPTION_KIND_KEY = (("COMBINATION", "optionCombinations"), ("STANDARD", "optionStandards"))
+
+
+def _strict_int(value: Any, label: str) -> int:
+    """요청에서 온 숫자를 엄격하게 정수로 바꿉니다(소수·문자 섞임 방지)."""
+    if isinstance(value, bool) or value is None:
+        raise HTTPException(status_code=400, detail="{}는 숫자여야 합니다".format(label))
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value != int(value):
+            raise HTTPException(status_code=400, detail="{}는 정수여야 합니다".format(label))
+        return int(value)
+    text = str(value).replace(",", "").strip()
+    if not re.fullmatch(r"-?\d{1,15}", text):
+        raise HTTPException(status_code=400, detail="{}는 숫자여야 합니다".format(label))
+    return int(text)
+
+
+def parse_option_stock_body(body: "OptionStockBody") -> List[dict]:
+    """요청 본문 → 옵션 항목 목록. optionInfo 래퍼와 간편 리스트 둘 다 받습니다."""
+    batches: List[Tuple[str, Any]] = []
+    info = body.optionInfo
+    if info is not None:
+        if not isinstance(info, dict):
+            raise HTTPException(status_code=400, detail="optionInfo 는 객체({...})여야 합니다")
+        unknown = sorted(set(info) - set(OPTION_INFO_FIELDS))
+        if unknown:
+            raise HTTPException(status_code=400,
+                                detail="optionInfo 에 알 수 없는 항목이 있습니다: " + ", ".join(unknown))
+        if "useStockManagement" in info and not isinstance(info.get("useStockManagement"), bool):
+            raise HTTPException(status_code=400,
+                                detail="optionInfo.useStockManagement 는 true / false 여야 합니다")
+        for key in ("optionCombinations", "optionStandards"):
+            if key in info:
+                batches.append(("optionInfo." + key, info[key]))
+    for key in ("optionCombinations", "optionStandards"):
+        top = getattr(body, key)
+        if top is not None:
+            batches.append((key, top))
+
+    entries: List[dict] = []
+    for label, value in batches:
+        if not isinstance(value, list):
+            raise HTTPException(status_code=400, detail="{} 는 목록([...])이어야 합니다".format(label))
+        for item in value:
+            if not isinstance(item, dict):
+                raise HTTPException(status_code=400,
+                                    detail="{} 항목은 객체({...})여야 합니다".format(label))
+            entries.append(item)
+    if not entries:
+        raise HTTPException(
+            status_code=400,
+            detail="바꿀 옵션이 없습니다 — optionCombinations(또는 optionStandards)에 "
+                   "[{\"id\": 123, \"stockQuantity\": 5}] 형식으로 보내 주세요")
+    return entries
+
+
+def build_option_stock_update(snapshot: dict, body: "OptionStockBody", no: int) -> dict:
+    """조회 결과 + 요청 → 옵션 재고 변경(PUT) 본문·변경 내역·주의사항.
+
+    - 보낸 옵션만 본문에 넣고, 생략한 price·usable 은 기존 값과 병합합니다.
+    - optionInfo(combo/standard)의 id 는 상품 조회 결과의 옵션 id 여야 합니다.
+    """
+    origin = snapshot.get("originProduct") if isinstance(snapshot.get("originProduct"), dict) else {}
+    combos, standards, use_now = _option_groups(snapshot)
+
+    known: Dict[int, dict] = {}
+    for kind, entries in (("COMBINATION", combos), ("STANDARD", standards)):
+        for entry in entries:
+            oid = _to_int(entry.get("id"))
+            if oid:
+                known[oid] = {"type": kind, "entry": entry}
+    if not known:
+        raise HTTPException(
+            status_code=400,
+            detail="원상품 {} 에는 조합형·표준형 옵션이 없습니다. 옵션이 없는 상품의 재고는 "
+                   "PATCH /api/products/{} 의 stockQuantity 로 바꿔 주세요".format(no, no))
+
+    warnings: List[str] = []
+    cur_sale_price = _to_int(origin.get("salePrice"))
+
+    # ── 판매가 ──
+    sale_req: Any = body.productSalePrice
+    if isinstance(sale_req, dict):
+        unknown = sorted(set(sale_req) - {"salePrice"})
+        if unknown:
+            raise HTTPException(status_code=400,
+                                detail="productSalePrice 에 알 수 없는 항목이 있습니다: " + ", ".join(unknown))
+        sale_req = sale_req.get("salePrice")
+    if sale_req is None:
+        sale_after = cur_sale_price
+        if not 1 <= sale_after <= MAX_OPTION_PRICE:
+            raise HTTPException(status_code=400,
+                                detail="상품 판매가(salePrice)를 확인하지 못했습니다. "
+                                       "productSalePrice.salePrice 를 함께 보내 주세요")
+    else:
+        sale_after = _strict_int(sale_req, "productSalePrice.salePrice")
+        if not 1 <= sale_after <= MAX_OPTION_PRICE:
+            raise HTTPException(status_code=400,
+                                detail="productSalePrice.salePrice 는 1~999,999,990원 사이여야 합니다")
+        if sale_after != cur_sale_price:
+            warnings.append("상품 판매가가 {}원 → {}원으로 함께 바뀝니다.".format(cur_sale_price, sale_after))
+
+    # ── 옵션별 값 병합 ──
+    selected: Dict[str, List[dict]] = {"COMBINATION": [], "STANDARD": []}
+    changes_options: List[dict] = []
+    seen: Dict[int, None] = {}
+    for item in parse_option_stock_body(body):
+        unknown = sorted(set(item) - set(OPTION_STOCK_ENTRY_FIELDS))
+        if unknown:
+            raise HTTPException(status_code=400,
+                                detail="옵션 항목에 알 수 없는 값이 있습니다: " + ", ".join(unknown) +
+                                       " (id·stockQuantity·price·usable 만 됩니다)")
+        if item.get("id") in (None, ""):
+            raise HTTPException(status_code=400, detail="옵션 항목에 id 가 필요합니다")
+        oid = _strict_int(item.get("id"), "옵션 id")
+        if oid in seen:
+            raise HTTPException(status_code=400, detail="같은 옵션 id 가 두 번 들어 있습니다: {}".format(oid))
+        seen[oid] = None
+        if oid not in known:
+            raise HTTPException(
+                status_code=400,
+                detail="이 상품에 없는 옵션 id 입니다: {} (사용 가능한 id: {})".format(
+                    oid, ", ".join(str(k) for k in sorted(known)[:20])))
+
+        entry = known[oid]["entry"]
+        cur_stock = _to_int(entry.get("stockQuantity")) if entry.get("stockQuantity") is not None else 0
+        cur_price = _to_int(entry.get("price")) if entry.get("price") is not None else 0
+        cur_usable = True if entry.get("usable") is None else bool(entry.get("usable"))
+
+        after: Dict[str, Any] = {"id": oid}
+        if "stockQuantity" in item:
+            stock = _strict_int(item.get("stockQuantity"), "stockQuantity")
+            if not 0 <= stock <= MAX_OPTION_STOCK:
+                raise HTTPException(status_code=400,
+                                    detail="재고 수량(stockQuantity)은 0~99,999,999 사이여야 합니다")
+            after["stockQuantity"] = stock
+        else:
+            after["stockQuantity"] = cur_stock
+        if "price" in item:
+            price = _strict_int(item.get("price"), "price")
+        else:
+            price = cur_price
+        if not -MAX_OPTION_PRICE <= price <= MAX_OPTION_PRICE:
+            raise HTTPException(status_code=400,
+                                detail="옵션가(price)는 -999,999,990 ~ 999,999,990 사이여야 합니다")
+        after["price"] = price
+        if "usable" in item:
+            if not isinstance(item.get("usable"), bool):
+                raise HTTPException(status_code=400, detail="usable 은 true / false 여야 합니다")
+            usable = bool(item.get("usable"))
+        else:
+            usable = cur_usable
+        after["usable"] = usable
+
+        diff = {}
+        for key, before in (("stockQuantity", cur_stock), ("price", cur_price), ("usable", cur_usable)):
+            if not _same(before, after[key]):
+                diff[key] = {"before": before, "after": after[key]}
+        changes_options.append({
+            "id": oid,
+            "type": known[oid]["type"],
+            "name": _option_name(entry),
+            "changes": diff,
+        })
+        selected[known[oid]["type"]].append(after)
+
+    # ── 옵션 재고 수량 관리 여부 ──
+    use_flag = body.useStockManagement
+    info = body.optionInfo if isinstance(body.optionInfo, dict) else {}
+    if "useStockManagement" in info and isinstance(info.get("useStockManagement"), bool):
+        use_flag = info.get("useStockManagement")
+    if use_flag is False:
+        raise HTTPException(
+            status_code=400,
+            detail="useStockManagement=false 는 옵션 재고를 9,999로 모두 바꿔 버려서 중계 서버가 막았습니다. "
+                   "재고 관리를 끄려면 스마트스토어센터에서 직접 해 주세요")
+    use_out: Optional[bool] = True if use_flag is True else None
+    if use_now is False:
+        # 재고 관리가 꺼진 상품은 '모든 옵션의 재고'를 함께 보내야 네이버가 받아 줍니다.
+        missing = [oid for oid in sorted(known) if oid not in seen]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail="이 상품은 옵션 재고 수량 관리가 꺼진 상태(useStockManagement=false)라 모든 옵션의 "
+                       "재고를 함께 보내야 합니다 — 빠진 옵션 id: {}".format(
+                           ", ".join(str(m) for m in missing[:20])))
+        use_out = True
+        warnings.append("옵션 재고 수량 관리가 꺼진 상품이라 이번 요청으로 켜집니다(useStockManagement=true).")
+    elif use_now is True:
+        use_out = True
+
+    info_out: Dict[str, Any] = {}
+    for kind, key in OPTION_KIND_KEY:
+        group = selected[kind]
+        if group:
+            info_out[key] = group
+    if use_out is not None:
+        info_out["useStockManagement"] = use_out
+
+    payload: Dict[str, Any] = {
+        "productSalePrice": {"salePrice": sale_after},
+        "optionInfo": info_out,
+    }
+    discount_changed = False
+    if "immediateDiscountPolicy" in body.model_fields_set:
+        discount = body.immediateDiscountPolicy
+        if discount is not None and not isinstance(discount, dict):
+            raise HTTPException(status_code=400, detail="immediateDiscountPolicy 는 객체({...}) 또는 null 이어야 합니다")
+        payload["immediateDiscountPolicy"] = discount
+        discount_changed = True
+        if discount is None:
+            warnings.append("immediateDiscountPolicy=null 이라 기존 즉시할인이 삭제됩니다.")
+
+    # 옵션가까지 반영한 실판매가가 0원 밑으로 가면 네이버가 거절합니다.
+    for group in (selected["COMBINATION"], selected["STANDARD"]):
+        for after in group:
+            if sale_after + int(after["price"]) < 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="옵션 id {} 의 옵션가({}원) 때문에 실판매가가 0원 미만이 됩니다".format(
+                        after["id"], after["price"]))
+
+    changes: Dict[str, Any] = {
+        "productSalePrice": {"before": cur_sale_price, "after": sale_after},
+        "options": changes_options,
+    }
+    if use_now is not True and use_out is True:
+        changes["useStockManagement"] = {"before": use_now, "after": True}
+
+    merge_stock: Dict[int, int] = {}
+    for kind, entries in (("COMBINATION", combos), ("STANDARD", standards)):
+        for entry in entries:
+            merge_stock[_to_int(entry.get("id"))] = _to_int(entry.get("stockQuantity"))
+    view_after = options_view(snapshot)
+    after_by_id: Dict[int, dict] = {}
+    for kind in ("COMBINATION", "STANDARD"):
+        for after in selected[kind]:
+            merge_stock[after["id"]] = int(after["stockQuantity"])
+            after_by_id[after["id"]] = after
+    for row in view_after:
+        after = after_by_id.get(row.get("id"))
+        if after:
+            row["stockQuantity"] = after["stockQuantity"]
+            row["price"] = after["price"]
+            row["usable"] = after["usable"]
+
+    changed = sale_after != cur_sale_price or discount_changed
+    changed = changed or (use_out is True and use_now is not True)
+    changed = changed or any(item["changes"] for item in changes_options)
+
+    return {
+        "payload": payload,
+        "changes": changes,
+        "warnings": warnings,
+        "changed": changed,
+        "salePrice": sale_after,
+        "salePriceBefore": cur_sale_price,
+        "optionStockSumBefore": sum(_to_int(e.get("stockQuantity")) for e in combos + standards),
+        "optionStockSumAfter": sum(merge_stock.values()),
+        "optionsAfter": view_after,
     }
 
 
@@ -1544,6 +1885,26 @@ class ProductPatchBody(BaseModel):
     model_config = {"extra": "forbid"}
 
 
+class OptionStockBody(BaseModel):
+    """옵션별 재고·옵션가·사용여부 수정 요청 (v2.3.0).
+
+    두 가지 모양을 모두 받습니다.
+      {"optionInfo": {"optionCombinations": [{"id": 1, "stockQuantity": 5}]}}
+      {"optionCombinations": [{"id": 1, "stockQuantity": 5}]}
+    생략한 price · usable 은 상품 조회 결과의 기존 값과 병합합니다.
+    """
+
+    optionInfo: Optional[Any] = None
+    optionCombinations: Optional[Any] = None
+    optionStandards: Optional[Any] = None
+    useStockManagement: Optional[bool] = None
+    productSalePrice: Optional[Any] = None
+    immediateDiscountPolicy: Optional[Any] = None
+    dryRun: bool = False
+
+    model_config = {"extra": "forbid"}
+
+
 @app.get("/")
 async def root() -> dict:
     return {"ok": True, "service": SERVICE, "version": VERSION,
@@ -1785,6 +2146,84 @@ async def patch_product(origin_product_no: str, body: ProductPatchBody, request:
         "originProductNo": no,
         "changes": effective,
         "product": product,
+        "warnings": warnings,
+        "cacheCleared": True,
+    }
+
+
+# ─────────────────── 옵션별 재고 수정 (v2.3.0) ───────────────────
+@app.put("/api/products/{origin_product_no}/option-stock")
+@app.patch("/api/products/{origin_product_no}/option-stock")
+async def put_product_option_stock(origin_product_no: str, body: OptionStockBody, request: Request,
+                                   x_dashboard_pin: Optional[str] = Header(default=None)) -> dict:
+    """옵션별 재고(·옵션가·사용여부) 수정 — 네이버 '상품 옵션 재고 변경' API 중계.
+
+    - `optionInfo.optionCombinations` 래프와 간편한 `optionCombinations` 목록 모두 허용
+    - `[{"id": 123, "stockQuantity": 5}]` 처럼 일부만 보내면 기존 price·usable 은 병합
+    - `dryRun: true` 면 네이버 호출 없이 최종 payload·변경 전후만 돌려줍니다
+    - 옵션이 없는 상품은 400 (PATCH /api/products/{no} 의 stockQuantity 를 쓰세요)
+    """
+    require_pin(x_dashboard_pin, request)
+    no = parse_origin_product_no(origin_product_no)
+    try:
+        snapshot, _ = await _load_product_snapshot(no, fresh=True)
+        plan = build_option_stock_update(snapshot, body, no)
+        if body.dryRun:
+            return {
+                "ok": True,
+                "dryRun": True,
+                "version": VERSION,
+                "originProductNo": no,
+                "changes": plan["changes"],
+                "payload": plan["payload"],
+                "options": plan["optionsAfter"],
+                "optionStockSumBefore": plan["optionStockSumBefore"],
+                "optionStockSumAfter": plan["optionStockSumAfter"],
+                "warnings": plan["warnings"],
+            }
+        if not plan["changed"]:
+            return {
+                "ok": True,
+                "changed": False,
+                "version": VERSION,
+                "originProductNo": no,
+                "product": summarize_product(snapshot, no),
+                "options": options_view(snapshot),
+                "message": "이미 요청한 값과 같습니다 (네이버 API 호출 없음)",
+                "warnings": plan["warnings"],
+            }
+        await naver.update_option_stock(no, plan["payload"])
+    except NaverError:
+        invalidate_product_cache(no)      # 실패해도 다음 조회는 최신 값으로
+        raise
+
+    invalidate_product_cache(no)
+    warnings = list(plan["warnings"])
+    try:
+        fresh, _ = await _load_product_snapshot(no, fresh=True)
+    except NaverError:
+        fresh = None
+        warnings.append("수정은 반영됐지만 재조회에 실패해 아래 값이 이전 상태일 수 있습니다 — "
+                        "잠시 뒤 GET /api/products/{} 로 확인해 주세요.".format(no))
+    if fresh:
+        product = summarize_product(fresh, no)
+        options = options_view(fresh)
+    else:
+        product = summarize_product(snapshot, no)
+        options = plan["optionsAfter"]
+
+    touched = [item["id"] for item in plan["changes"]["options"] if item["changes"]]
+    log.info("옵션 재고 수정 완료 originProductNo=%s optionIds=%s", no, touched)
+    return {
+        "ok": True,
+        "changed": True,
+        "version": VERSION,
+        "originProductNo": no,
+        "changes": plan["changes"],
+        "product": product,
+        "options": options,
+        "optionStockSumBefore": plan["optionStockSumBefore"],
+        "optionStockSumAfter": product.get("optionStockSum", plan["optionStockSumAfter"]),
         "warnings": warnings,
         "cacheCleared": True,
     }

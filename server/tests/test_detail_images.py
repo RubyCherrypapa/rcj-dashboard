@@ -36,9 +36,9 @@ def gif_bytes() -> bytes:
 
 
 # ─────────────────────────── 버전 ───────────────────────────
-def test_version_is_220():
-    assert server.VERSION == "2.2.0"
-    assert server.app.version == "2.2.0"
+def test_version_is_230():
+    assert server.VERSION == "2.3.0"
+    assert server.app.version == "2.3.0"
 
 
 # ─────────────────────────── 조회: 상세·이미지 ───────────────────────────
@@ -270,7 +270,7 @@ def test_upload_single_file(client, stub):
     assert res.status_code == 200
     body = res.json()
     assert body["ok"] is True
-    assert body["version"] == "2.2.0"
+    assert body["version"] == "2.3.0"
     assert body["count"] == 1
     assert body["urls"] == ["https://shop-phinf.pstatic.net/20261206/{}/rep.png".format(ORIGIN_NO)]
     assert body["images"] == [{"url": body["urls"][0]}]

@@ -104,6 +104,9 @@ class NaverStub:
         self.upload_calls = 0
         self.upload_batches: list[list[tuple[str, bytes, str]]] = []
         self.upload_error: Exception | None = None
+        self.option_put_calls = 0
+        self.option_put_bodies: list[dict] = []
+        self.option_error: Exception | None = None
 
     async def get(self, origin_product_no: int) -> dict:
         self.get_calls += 1
@@ -121,6 +124,37 @@ class NaverStub:
         result["smartstoreChannelProductNo"] = self.snapshot.get("smartstoreChannelProductNo")
         self.snapshot = copy.deepcopy(result)
         return result
+
+    async def put_option_stock(self, origin_product_no: int, body: dict) -> dict:
+        """네이버 '상품 옵션 재고 변경'과 같이 보낸 옵션만 반영합니다."""
+        self.option_put_calls += 1
+        self.option_put_bodies.append(copy.deepcopy(body))
+        if self.option_error:
+            raise self.option_error
+        info = ((self.snapshot.get("originProduct") or {}).get("detailAttribute") or {}).get("optionInfo") or {}
+        incoming = (body.get("optionInfo") or {}) if isinstance(body, dict) else {}
+        for key in ("optionCombinations", "optionStandards"):
+            sent_list = incoming.get(key) or []
+            for entry in info.get(key) or []:
+                if not isinstance(entry, dict):
+                    continue
+                for sent in sent_list:
+                    if str(sent.get("id")) != str(entry.get("id")):
+                        continue
+                    for field in ("stockQuantity", "price", "usable"):
+                        if field in sent:
+                            entry[field] = sent[field]
+        if isinstance(incoming.get("useStockManagement"), bool):
+            info["useStockManagement"] = incoming["useStockManagement"]
+        sale = (body.get("productSalePrice") or {}).get("salePrice")
+        if isinstance(sale, int):
+            self.snapshot["originProduct"]["salePrice"] = sale
+        return {}
+
+    @property
+    def last_option_body(self) -> dict:
+        assert self.option_put_bodies, "옵션 재고 변경(PUT)이 호출되지 않았습니다"
+        return self.option_put_bodies[-1]
 
     async def upload(self, files: list[tuple[str, bytes, str]]) -> dict:
         self.upload_calls += 1
@@ -152,6 +186,7 @@ def stub(monkeypatch) -> NaverStub:
     s = NaverStub()
     monkeypatch.setattr(server.naver, "origin_product", s.get)
     monkeypatch.setattr(server.naver, "update_origin_product", s.put)
+    monkeypatch.setattr(server.naver, "update_option_stock", s.put_option_stock)
     monkeypatch.setattr(server.naver, "upload_images", s.upload)
     server._PRODUCT_CACHE.clear()
     return s

@@ -101,8 +101,9 @@ sudo bash install.sh
 | GET | `/api/summary?month=YYYY-MM` | 월 주문·매출·오늘 현황·재고 (헤더 `X-Dashboard-Pin` 필요) |
 | GET | `/api/manual?month=YYYY-MM` | 광고비·기타 조회 |
 | POST | `/api/manual` | `{"month":"2026-12","adCost":10000,"otherCost":0,"memo":""}` |
-| GET | `/api/products/{originProductNo}` | 원상품 상세 조회 — 판매가·즉시할인·재고·카테고리·판매/전시상태·**상세페이지·이미지** |
+| GET | `/api/products/{originProductNo}` | 원상품 상세 조회 — 판매가·즉시할인·재고·카테고리·판매/전시상태·**상세페이지·이미지·옵션 목록(`options`)** |
 | PATCH | `/api/products/{originProductNo}` | 원상품 부분 수정 (`PUT` 도 같은 동작) — **상세페이지·이미지** 포함 |
+| PUT | `/api/products/{originProductNo}/option-stock` | **옵션별 재고·옵션가·사용여부 수정** (`PATCH` 도 같은 동작, `dryRun` 지원) |
 | POST | `/api/images/upload` | 상품 이미지 다건 등록 — 파일을 네이버에 올리고 이미지 URL 을 돌려줍니다 |
 
 ### 상품 수정 사용법
@@ -144,8 +145,66 @@ curl -s -X PATCH -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" 
 
 - 상세페이지(`detailContent`)·상품정보제공고시·카테고리·재고·이미지는 **보내지 않으면 기존 값이 유지**되므로,
   서버는 바꿀 때만 요청에 넣습니다. (스마트에디터 ONE 로 만든 상세페이지도 그대로 유지됩니다.)
-- 옵션 상품은 `stockQuantity` 가 상품 전체 재고만 바꿉니다. 옵션별 재고는 스마트스토어센터에서 관리하세요.
+- 옵션 상품은 `stockQuantity` 가 상품 전체 재고만 바꿉니다. 옵션별 재고는 아래 **옵션별 재고 바꾸기**
+  (`PUT /api/products/{originProductNo}/option-stock`)로 바꿉니다.
 - 판매대기·판매종료·삭제 상태 상품은 이 API로 수정할 수 없습니다(스마트스토어센터에서 변경).
+
+### 옵션별 재고 바꾸기
+
+조합형·표준형 옵션 상품의 **옵션 하나하나의 재고 수량·옵션가·사용여부**를 바꿉니다.
+네이버의 `PUT /v1/products/origin-products/{originProductNo}/option-stock` 을 그대로 중계합니다.
+
+```bash
+# 1) 옵션 id 확인 — product.options[].id, product.useStockManagement
+curl -s -H "X-Dashboard-Pin: $PIN" "$BASE/api/products/$NO" | python3 -m json.tool | grep -A6 options
+
+# 2) 옵션 재고만 바꾸기 (간편한 목록 형태)
+curl -s -X PUT -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" \
+  -d '{"optionCombinations":[{"id":60923766911,"stockQuantity":5},{"id":60923766912,"stockQuantity":0}]}' \
+  "$BASE/api/products/$NO/option-stock"
+
+# 3) 네이버 형식 그대로 보내도 됩니다 (optionInfo 래퍼)
+curl -s -X PUT -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" \
+  -d '{"optionInfo":{"optionCombinations":[{"id":60923766911,"stockQuantity":5}]}}' \
+  "$BASE/api/products/$NO/option-stock"
+
+# 4) 먼저 확인만 (네이버 호출 없이 최종 payload·변경 전후를 돌려줍니다)
+curl -s -X PUT -H "X-Dashboard-Pin: $PIN" -H "Content-Type: application/json" \
+  -d '{"optionCombinations":[{"id":60923766911,"stockQuantity":5}],"dryRun":true}' \
+  "$BASE/api/products/$NO/option-stock"
+```
+
+| 보낼 수 있는 항목 | 값 |
+|---|---|
+| `optionCombinations` / `optionStandards` | `[{"id": 60923766911, "stockQuantity": 5, "price": 0, "usable": true}]` — 보낸 옵션만 바뀝니다 |
+| `optionInfo` | 위 목록을 네이버 형식대로 묶은 형태 (`{"optionCombinations": […]}`) — 둘 다 허용 |
+| `productSalePrice` | `{"salePrice": 32900}` — 보내지 않으면 **기존 판매가 그대로** |
+| `useStockManagement` | `true` 만 보낼 수 있습니다(`false` 는 재고가 9999로 초기화되어 400) |
+| `immediateDiscountPolicy` | 보낼 때만 반영 (보내지 않으면 기존 즉시할인 유지) |
+| `dryRun` | `true` 면 저장 없이 `payload`·`changes` 만 돌려줍니다 |
+
+응답(실행):
+
+```json
+{"ok":true,"changed":true,"version":"2.3.0","originProductNo":12345678,
+ "changes":{"productSalePrice":{"before":32900,"after":32900},
+            "options":[{"id":60923766911,"type":"COMBINATION","name":"블랙",
+                        "changes":{"stockQuantity":{"before":3,"after":5}}}]},
+ "product":{"optionStockSum":9,"options":[…], …},
+ "optionStockSumBefore":7,"optionStockSumAfter":9,"warnings":[],"cacheCleared":true}
+```
+
+- **안전 병합**: 옵션 항목에서 `price`·`usable`·`stockQuantity` 를 생략하면 네이버는 각각 0·true·0으로
+  바꿔 버립니다. 그래서 서버가 직전 상품 조회 값과 병합해 기존 값을 명시적으로 다시 보냅니다.
+  (옵션가를 보내야 하므로 `productSalePrice` 도 기존 판매가로 함께 보냅니다 — 판매가는 바뀌지 않습니다.)
+- **400 으로 막는 것**: 음수·범위 밖 재고, 빈 목록, 없는 옵션 id, 중복 id, 알 수 없는 항목,
+  옵션이 없는 상품, 옵션가 때문에 실판매가가 0원 미만이 되는 요청, `useStockManagement=false`.
+- **옵션 재고 관리가 꺼진 상품**(`useStockManagement=false`): 일부 옵션만 보내면 네이버가 거절하므로,
+  모든 옵션 id 를 함께 보내야 합니다(그때 `useStockManagement=true` 로 켜지며 `warnings` 에 안내).
+- 재고가 모두 0이 되면 네이버가 상품을 자동 품절(OUTOFSTOCK)로 바꾸고, 다시 채우면 판매중으로 돌아옵니다
+  (화면 반영은 캐시 때문에 조금 늦을 수 있습니다).
+- 같은 값만 보내면 `changed:false` 로 네이버를 호출하지 않습니다.
+- 수정 뒤 서버가 상품을 다시 조회해 `product`·`options` 에 실제 값을 담아 돌려줍니다.
 
 ### 상세페이지 · 이미지 바꾸기
 
@@ -216,7 +275,7 @@ sudo systemctl restart rcj-api
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt pytest
-.venv/bin/python -m pytest tests -q     # 가짜 네이버 API 로 89개 항목 검증
+.venv/bin/python -m pytest tests -q     # 가짜 네이버 API 로 131개 항목 검증
 ```
 
 테스트는 실제 네이버 키 없이 돌아갑니다. PIN 인증 실패, 단건 조회, 부분 수정(상품명·판매가·
